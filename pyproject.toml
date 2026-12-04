@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photobook"
+version = "0.1.0"
+description = "Linux/KDE native photobook creation software with chronological tag-filtered layout and PDF publishing"
+requires-python = ">=3.10"
+dependencies = [
+    "PyQt6>=6.5",
+    "Pillow>=10.0",
+]
+
+[project.gui-scripts]
+photobook = "photobook.main:main"
+
+[tool.setuptools.packages.find]
+include = ["photobook*"]
+
+[tool.setuptools.package-data]
+photobook = ["assets/*.svg"]

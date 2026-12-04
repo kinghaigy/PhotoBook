@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Photobook
+GenericName=Photobook Creator
+Comment=Create print-ready photobooks with chronological photo layout and PDF export
+Exec=python3 /home/harrison/Projects/photobook/run_photobook.py %f
+Icon=photobook
+Terminal=false
+Categories=Graphics;Photography;Qt;KDE;
+MimeType=application/json;
+StartupWMClass=photobook
