@@ -4,13 +4,118 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .page_sizes import format_dimensions
 
 FORMAT_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class ColorPalettePreset:
+    """Named 5-color print-friendly background palette."""
+
+    name: str
+    colors: tuple[str, str, str, str, str]
+
+
+COLOR_PALETTE_PRESETS: tuple[ColorPalettePreset, ...] = (
+    ColorPalettePreset(
+        "Coastal & Linen",
+        ("#F5EFE6", "#D8CFC2", "#9BB2B8", "#466373", "#1E3242"),
+    ),
+    ColorPalettePreset(
+        "Botanical Sage",
+        ("#F4F5F0", "#D6E0D3", "#92A88D", "#4F6B52", "#23362B"),
+    ),
+    ColorPalettePreset(
+        "Terracotta & Earth",
+        ("#F7EFE7", "#E4CBB8", "#C88A6B", "#8C4E3B", "#3D2922"),
+    ),
+    ColorPalettePreset(
+        "Nordic Minimal",
+        ("#F5F6F8", "#DFE3E8", "#A7B0BC", "#525C68", "#22272E"),
+    ),
+    ColorPalettePreset(
+        "Heirloom Warmth",
+        ("#FAF6EE", "#E8DCC8", "#C5AD8C", "#7D634A", "#382A1E"),
+    ),
+    ColorPalettePreset(
+        "Sunset & Rose",
+        ("#FBF2F0", "#ECC8C0", "#D48E82", "#8B4B55", "#321F28"),
+    ),
+    ColorPalettePreset(
+        "Classic Editorial",
+        ("#F3F1EC", "#D5D1C8", "#8F8B82", "#3E4A59", "#1B1D21"),
+    ),
+    ColorPalettePreset(
+        "Mediterranean Summer",
+        ("#FBF7EE", "#F1D6A0", "#7BA7BC", "#2C5D7C", "#1B3447"),
+    ),
+    ColorPalettePreset(
+        "Autumn Harvest",
+        ("#F6F0E6", "#DFB87F", "#B5683E", "#5D6B4B", "#3B2820"),
+    ),
+    ColorPalettePreset(
+        "Pastel Nursery",
+        ("#FBF7F4", "#E7DFD5", "#D4E2DC", "#D8E2EE", "#EAD7D7"),
+    ),
+)
+
+DEFAULT_PALETTE_NAME = COLOR_PALETTE_PRESETS[0].name
+DEFAULT_PALETTE_COLORS: tuple[str, ...] = COLOR_PALETTE_PRESETS[0].colors
+
+
+def relative_luminance_hex(hex_color: str) -> float:
+    """Compute WCAG 2.1 relative luminance in [0.0, 1.0] for a #RRGGBB hex color."""
+    s = (hex_color or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        return 1.0
+    try:
+        r = int(s[0:2], 16) / 255.0
+        g = int(s[2:4], 16) / 255.0
+        b = int(s[4:6], 16) / 255.0
+    except ValueError:
+        return 1.0
+
+    def _lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def is_dark_hex_color(hex_color: str) -> bool:
+    """Return True when light ink has stronger WCAG contrast than dark ink on hex_color."""
+    # Contrast ratio with white (#FFF, L=1) vs charcoal (#1E1E1E, L~0.013):
+    # crossover occurs near L ≈ 0.18; slight bias toward crisp white on saturated mid-dark tones (L < 0.24).
+    return relative_luminance_hex(hex_color) < 0.24
+
+
+def normalize_palette_colors(colors: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Return a clean list of exactly 5 uppercase #RRGGBB hex colors."""
+    result: list[str] = []
+    if colors:
+        for raw in colors:
+            s = str(raw).strip()
+            if not s.startswith("#"):
+                s = "#" + s
+            if len(s) == 7:
+                try:
+                    int(s[1:], 16)
+                    result.append(s.upper())
+                except ValueError:
+                    pass
+            if len(result) == 5:
+                break
+    for fallback in DEFAULT_PALETTE_COLORS:
+        if len(result) >= 5:
+            break
+        result.append(fallback)
+    return result[:5]
 
 
 def user_config_dir() -> Path:
@@ -70,6 +175,10 @@ class BookFormat:
     caption_color: str = "#4A4A4A"
     page_number_color: str = "#7A7A7A"
 
+    # Active 5-color page background palette (offered as 1-click swatches in Book Layout)
+    palette_name: str = DEFAULT_PALETTE_NAME
+    palette_colors: list[str] = field(default_factory=lambda: list(DEFAULT_PALETTE_COLORS))
+
     # Print bleed (mm)
     bleed_mm: float = 0.0
 
@@ -78,6 +187,7 @@ class BookFormat:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["palette_colors"] = normalize_palette_colors(self.palette_colors)
         data["schema_version"] = FORMAT_SCHEMA_VERSION
         return data
 
@@ -85,6 +195,8 @@ class BookFormat:
     def from_dict(cls, data: dict[str, Any]) -> BookFormat:
         valid_fields = {f for f in cls.__dataclass_fields__}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
+        if "palette_colors" in filtered:
+            filtered["palette_colors"] = normalize_palette_colors(filtered["palette_colors"])
         return cls(**filtered)
 
     def clone(self) -> BookFormat:

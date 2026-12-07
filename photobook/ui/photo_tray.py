@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..models.album import SUPPORTED_IMAGE_EXTENSIONS, AlbumProject, PhotoItem, format_short_date
+from ..models.rich_text import rich_text_to_plain
 from ..services.image_cache import ImageCache
 from .drag_drop import accept_external_drop_event, extract_dropped_paths, has_external_file_mime
 from .theme import blend_colors, is_dark_palette, theme_icon
@@ -73,8 +74,9 @@ class _TrayPhotoModel(QAbstractListModel):
             count = self._usage.get(photo.rel_path, 0)
             tags = ", ".join(photo.tags) if photo.tags else "Untagged"
             tip = f"{photo.filename}\nTaken: {photo.effective_date[:16].replace('T', ' ')}\nTags: {tags}\nUsed in book: {count}×"
-            if photo.caption:
-                tip += f"\nCaption: {photo.caption}"
+            plain_cap = rich_text_to_plain(photo.caption).strip()
+            if plain_cap:
+                tip += f"\nCaption: {plain_cap}"
             return tip
         return None
 
@@ -129,7 +131,7 @@ class _TrayPhotoDelegate(QStyledItemDelegate):
         painter.fillRect(thumb_rect, well)
 
         abs_path = project.resolve_photo_path(photo.rel_path)
-        is_missing = not abs_path.is_file()
+        is_missing = not self._cache.is_file_cached(abs_path)
         pm = None if is_missing else self._cache.get_best_available(abs_path, 240, rotation=photo.rotation)
         if pm is not None and not pm.isNull():
             scaled = pm.size().scaled(
@@ -525,4 +527,5 @@ class PhotoTray(QFrame):
             self.photo_activated.emit(photo.rel_path)
 
     def _on_image_loaded(self, _path: str, _dim: int) -> None:
-        self.list_view.viewport().update()
+        if self.isVisible():
+            self.list_view.viewport().update()

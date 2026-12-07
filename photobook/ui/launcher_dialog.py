@@ -8,6 +8,7 @@ from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -33,6 +34,8 @@ from ..models.album import (
     STORAGE_MODE_ABSOLUTE,
     STORAGE_MODE_RELATIVE,
     AlbumProject,
+    ProjectSettingsBundle,
+    extract_project_settings,
     format_display_date,
 )
 from ..models.book_format import BookFormat, builtin_formats, list_saved_formats
@@ -165,14 +168,93 @@ class _ModeCard(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+class ImportSettingsDialog(QDialog):
+    """Confirm which non-content settings to import from another PhotoBook.json into the current project."""
+
+    def __init__(self, bundle: ProjectSettingsBundle, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Import Book Settings from Project")
+        self.setMinimumWidth(480)
+        self.bundle = bundle
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(12)
+
+        hdr = QLabel(f"Import Settings from “{bundle.source_name}”")
+        hdr.setObjectName("HeroTitle")
+        hdr.setWordWrap(True)
+        lay.addWidget(hdr)
+
+        src_lbl = QLabel(str(bundle.source_path))
+        src_lbl.setObjectName("MutedLabel")
+        src_lbl.setWordWrap(True)
+        lay.addWidget(src_lbl)
+
+        note = QLabel(
+            "Only book settings are imported. Your current project's photos, interior pages, "
+            "captions, stories, and cover contents will not be touched."
+        )
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+        card = QFrame()
+        card.setObjectName("Card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(8)
+
+        self.format_chk = QCheckBox(
+            f"Book Format && Typography ({bundle.book_format.dimensions_label()}, margins, fonts, colors, page numbers)"
+        )
+        self.format_chk.setChecked(True)
+        cl.addWidget(self.format_chk)
+
+        self.cover_chk = QCheckBox(
+            f"Cover && Spine Specifications ({bundle.cover_binding_type.title()}, {bundle.cover_spine_width_mm:g} mm spine, cover background colors)"
+        )
+        self.cover_chk.setChecked(True)
+        cl.addWidget(self.cover_chk)
+
+        fam_count = len(bundle.people)
+        self.people_chk = QCheckBox(
+            f"Family Members ({fam_count} member(s) — merges without duplicates)"
+            if fam_count
+            else "Family Members (none in source project)"
+        )
+        self.people_chk.setChecked(fam_count > 0)
+        self.people_chk.setEnabled(fam_count > 0)
+        cl.addWidget(self.people_chk)
+
+        tag_count = len(bundle.custom_tags)
+        self.tags_chk = QCheckBox(
+            f"Custom Tags ({tag_count} tag(s) — merges without duplicates)"
+            if tag_count
+            else "Custom Tags (none in source project)"
+        )
+        self.tags_chk.setChecked(tag_count > 0)
+        self.tags_chk.setEnabled(tag_count > 0)
+        cl.addWidget(self.tags_chk)
+
+        lay.addWidget(card)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = btns.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("Import Settings")
+        ok_btn.setObjectName("PrimaryButton")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+
 class NewProjectDialog(QDialog):
-    """Two-step New Photobook wizard: Step 1 chooses Collaborative vs Solo; Step 2 configures project."""
+    """Two-step New Photobook wizard: Step 1 chooses Portable vs Solo; Step 2 configures project."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("New Photobook Project")
         self.setMinimumWidth(680)
         self._format: BookFormat = builtin_formats()[0].clone()
+        self._imported_bundle: ProjectSettingsBundle | None = None
         self._storage_mode: str = STORAGE_MODE_RELATIVE
         self._syncing = False
         self.created_project: AlbumProject | None = None
@@ -381,7 +463,36 @@ class NewProjectDialog(QDialog):
         fmt_row.addWidget(customize_btn)
         form.addRow("Book Style Preset:", fmt_row)
 
+        # Optional: import all book settings (excluding contents) from an existing PhotoBook.json
+        imp_row = QHBoxLayout()
+        self.import_settings_btn = QPushButton(
+            theme_icon("document-import", "document-open"), "Import from PhotoBook.json…"
+        )
+        self.import_settings_btn.setAutoDefault(False)
+        self.import_settings_btn.setDefault(False)
+        self.import_settings_btn.setToolTip(
+            "Copy book format, typography, cover/spine specs, family birthdates, and tags from another project (no photos or pages)"
+        )
+        self.import_settings_btn.clicked.connect(self._browse_import_settings)
+        imp_row.addWidget(self.import_settings_btn)
+
+        self.clear_import_btn = QPushButton("Clear")
+        self.clear_import_btn.setAutoDefault(False)
+        self.clear_import_btn.setDefault(False)
+        self.clear_import_btn.setVisible(False)
+        self.clear_import_btn.clicked.connect(self._clear_imported_settings)
+        imp_row.addWidget(self.clear_import_btn)
+        imp_row.addStretch()
+        form.addRow("Copy Settings:", imp_row)
+
         layout.addLayout(form)
+
+        self.imported_settings_lbl = QLabel(
+            "Optional: copy format, cover/spine specs, family & tags from an existing project (no photos or pages)."
+        )
+        self.imported_settings_lbl.setObjectName("MutedLabel")
+        self.imported_settings_lbl.setWordWrap(True)
+        layout.addWidget(self.imported_settings_lbl)
 
         # Family section during book creation
         fam_group = QGroupBox("Family (Optional — for automatic ages in photo captions)")
@@ -522,6 +633,88 @@ class NewProjectDialog(QDialog):
             self.h_in.setValue(mm_to_inches(self._format.page_height_mm))
             self._syncing = False
 
+    def _browse_import_settings(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Book Settings from Project",
+            str(Path.home()),
+            "Photobook Project (*.json)",
+        )
+        if chosen:
+            self.import_settings_from_path(Path(chosen))
+
+    def import_settings_from_path(self, path: Path) -> bool:
+        """Load non-content book settings from an existing PhotoBook.json into the New Project form."""
+        try:
+            bundle = extract_project_settings(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", f"Could not read settings from:\n{path}\n\n{exc}")
+            return False
+
+        self._imported_bundle = bundle
+        self._format = bundle.book_format.clone()
+
+        # Sync page size combo & spinboxes
+        matched_idx = -1
+        for i, preset in enumerate(COMMON_PAGE_SIZES):
+            if (
+                abs(preset.width_mm - self._format.page_width_mm) < 0.6
+                and abs(preset.height_mm - self._format.page_height_mm) < 0.6
+            ):
+                matched_idx = i
+                break
+        self._syncing = True
+        if matched_idx >= 0:
+            self.size_combo.setCurrentIndex(matched_idx)
+        else:
+            self.size_combo.setCurrentIndex(self.size_combo.count() - 1)  # Custom
+        self.w_mm.setValue(self._format.page_width_mm)
+        self.h_mm.setValue(self._format.page_height_mm)
+        self.w_in.setValue(mm_to_inches(self._format.page_width_mm))
+        self.h_in.setValue(mm_to_inches(self._format.page_height_mm))
+        self._syncing = False
+        is_custom = matched_idx < 0
+        self.custom_widget.setVisible(is_custom)
+        self.form_layout.setRowVisible(self.custom_widget, is_custom)
+
+        if bundle.people:
+            self.family_editor.set_members(bundle.people)
+
+        parts = [
+            f"format ({self._format.dimensions_label()})",
+            f"{bundle.cover_binding_type} / {bundle.cover_spine_width_mm:g} mm spine",
+        ]
+        if bundle.people:
+            parts.append(f"{len(bundle.people)} family")
+        if bundle.custom_tags:
+            parts.append(f"{len(bundle.custom_tags)} tags")
+        self.imported_settings_lbl.setText(f"✓ Imported from “{bundle.source_name}”: " + ", ".join(parts) + ".")
+        self.imported_settings_lbl.setStyleSheet("color: #2E9E5B; font-weight: 600;")
+        self.clear_import_btn.setVisible(True)
+        self.adjustSize()
+        return True
+
+    def _clear_imported_settings(self) -> None:
+        self._imported_bundle = None
+        self.imported_settings_lbl.setStyleSheet("")
+        self.imported_settings_lbl.setText(
+            "Optional: copy format, cover/spine specs, family & tags from an existing project (no photos or pages)."
+        )
+        self.clear_import_btn.setVisible(False)
+
+    def _apply_imported_bundle_to_new_project(self, project: AlbumProject) -> None:
+        if self._imported_bundle is None:
+            return
+        project.apply_imported_settings(
+            self._imported_bundle,
+            include_format=False,  # self._format already applied (including any user tweaks)
+            include_cover_settings=True,
+            include_people=False,  # family_editor already populated & passed into create_new
+            include_tags=True,
+            apply_cover_templates=True,
+        )
+        project.save()
+
     def _validate_and_accept(self) -> None:
         loc_str = self.folder_edit.text().strip()
         if not loc_str:
@@ -565,6 +758,7 @@ class NewProjectDialog(QDialog):
                     book_format=self._format,
                     people=self.family_editor.members(),
                 )
+                self._apply_imported_bundle_to_new_project(self.created_project)
                 self.accept()
             except Exception as exc:
                 QMessageBox.critical(self, "Creation Failed", f"Could not create project:\n{exc}")
@@ -600,6 +794,7 @@ class NewProjectDialog(QDialog):
                 people=self.family_editor.members(),
                 scan_now=False,
             )
+            self._apply_imported_bundle_to_new_project(self.created_project)
             self.accept()
         except Exception as exc:
             QMessageBox.critical(self, "Creation Failed", f"Could not create project:\n{exc}")

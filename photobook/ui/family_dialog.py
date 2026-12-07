@@ -144,6 +144,12 @@ class FamilyMembersEditor(QWidget):
             self.table.removeRow(row)
             self._row_ids.pop(row)
 
+    def set_members(self, people: list[FamilyMember]) -> None:
+        self.table.setRowCount(0)
+        self._row_ids.clear()
+        for member in people:
+            self.add_member_row(member.clone())
+
     def members(self) -> list[FamilyMember]:
         result: list[FamilyMember] = []
         for row in range(self.table.rowCount()):

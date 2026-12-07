@@ -375,7 +375,9 @@ class TestUIWorkflows(unittest.TestCase):
             from PyQt6.QtWidgets import QCheckBox, QPushButton
             popup_empty = win_empty.book_view.canvas._people_popup
             self.assertTrue(popup_empty.isVisible())
-            self.assertEqual(len(popup_empty.findChildren(QCheckBox)), 0)
+            empty_chks = popup_empty.findChildren(QCheckBox)
+            self.assertEqual(len(empty_chks), 1)
+            self.assertEqual(empty_chks[0].text(), "Image caption")
             rot_btns = popup_empty.findChildren(QPushButton)
             self.assertEqual(len(rot_btns), 2)
             self.assertTrue(all(b.isVisible() for b in rot_btns))
@@ -480,9 +482,17 @@ class TestUIWorkflows(unittest.TestCase):
                 popup = book.canvas._people_popup
                 self.assertTrue(popup.isVisible())
                 chks = popup.findChildren(QCheckBox)
-                # 1 Date checkbox + 2 family checkboxes = 3 visible checkboxes
-                self.assertEqual(len(chks), 3)
+                # 1 Image caption checkbox + 1 Date checkbox + 2 family checkboxes = 4 visible checkboxes
+                self.assertEqual(len(chks), 4)
+                self.assertEqual(chks[0].text(), "Image caption")
                 self.assertTrue(all(c.isVisible() for c in chks))
+
+            # Toggling Image caption from the hover popup updates slot.show_caption cleanly
+            self.assertTrue(proj.pages[1].slots[0].show_caption)
+            book.canvas._on_popup_caption_toggled(0, False)
+            self.assertFalse(proj.pages[1].slots[0].show_caption)
+            book.canvas._on_popup_caption_toggled(0, True)
+            self.assertTrue(proj.pages[1].slots[0].show_caption)
 
             # Date only -> DD-MM-YYYY
             book.canvas._on_popup_date_toggled(0, True)

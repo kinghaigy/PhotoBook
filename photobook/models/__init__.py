@@ -1,33 +1,59 @@
 """Data models for photobook projects, formats, layouts, and recent history."""
 
 from .album import (
+    COVER_PAGE_INDICES,
     DEFAULT_PROJECT_FILENAME,
+    PAGE_IDX_BACK_COVER,
+    PAGE_IDX_FRONT_COVER,
+    PAGE_IDX_SPINE,
     STORAGE_MODE_ABSOLUTE,
     STORAGE_MODE_RELATIVE,
     AlbumProject,
+    BookCoverSpec,
     BookPage,
     FamilyMember,
     PhotoItem,
+    ProjectSettingsBundle,
     SlotPlacement,
     calculate_age_label,
     compute_file_fingerprint,
+    extract_project_settings,
 )
-from .book_format import BookFormat, builtin_formats, list_saved_formats, load_format_file, save_format_file
+from .book_format import (
+    COLOR_PALETTE_PRESETS,
+    BookFormat,
+    ColorPalettePreset,
+    builtin_formats,
+    is_dark_hex_color,
+    list_saved_formats,
+    load_format_file,
+    normalize_palette_colors,
+    relative_luminance_hex,
+    save_format_file,
+)
 from .page_sizes import COMMON_PAGE_SIZES, PageSizePreset, format_dimensions, inches_to_mm, mm_to_inches
 from .recent_projects import RecentProjectEntry, RecentProjectsStore
 from .templates import PAGE_TEMPLATES, PageTemplate, SlotSpec, get_template
 
 __all__ = [
     "AlbumProject",
+    "BookCoverSpec",
     "BookFormat",
     "BookPage",
+    "COLOR_PALETTE_PRESETS",
     "COMMON_PAGE_SIZES",
+    "COVER_PAGE_INDICES",
+    "ColorPalettePreset",
     "DEFAULT_PROJECT_FILENAME",
     "FamilyMember",
+    "PAGE_IDX_BACK_COVER",
+    "PAGE_IDX_FRONT_COVER",
+    "PAGE_IDX_SPINE",
     "PAGE_TEMPLATES",
     "PageSizePreset",
     "PageTemplate",
     "PhotoItem",
+    "ProjectSettingsBundle",
     "RecentProjectEntry",
     "RecentProjectsStore",
     "STORAGE_MODE_ABSOLUTE",
@@ -37,11 +63,15 @@ __all__ = [
     "builtin_formats",
     "calculate_age_label",
     "compute_file_fingerprint",
+    "extract_project_settings",
     "format_dimensions",
     "get_template",
     "inches_to_mm",
+    "is_dark_hex_color",
     "list_saved_formats",
     "load_format_file",
     "mm_to_inches",
+    "normalize_palette_colors",
+    "relative_luminance_hex",
     "save_format_file",
 ]

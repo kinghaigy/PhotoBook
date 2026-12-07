@@ -22,11 +22,11 @@ KEYBOARD_SHORTCUTS: list[tuple[str, list[tuple[str, str]]]] = [
     (
         "Project & Window",
         [
-            ("Ctrl+N", "Create a new photobook project"),
+            ("Ctrl+N", "Create a new photobook project (with optional Import Settings from PhotoBook.json)"),
             ("Ctrl+O", "Open an existing PhotoBook.json project"),
             ("Ctrl+S", "Save project now (changes also auto-save automatically)"),
             ("Ctrl+Shift+S", "Save As… — save a new version (Solo — This PC Only mode)"),
-            ("Ctrl+Shift+E", "Publish print-ready PDF"),
+            ("Ctrl+Shift+E", "Publish print-ready PDFs (Interior, Front Cover, Back Cover, Spine)"),
             ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
             ("Ctrl+1", "Switch to 1. Organize & Caption"),
             ("Ctrl+2", "Switch to 2. Book Layout"),
@@ -45,6 +45,7 @@ KEYBOARD_SHORTCUTS: list[tuple[str, list[tuple[str, str]]]] = [
             ("X", "Toggle Include / Exclude photo in book"),
             ("R", "Rotate selected photo(s) 90° clockwise (non-destructive metadata)"),
             ("C", "Focus the Caption / Description box"),
+            ("Ctrl+B / Ctrl+I / Ctrl+U", "Bold, Italic, or Underline selected text in Captions & Story boxes"),
             ("Enter (in Caption)", "Finish typing and return focus to photos for arrow navigation"),
             ("Shift+Enter (in Caption)", "Insert a new line inside a photo caption"),
             ("Esc (in text fields)", "Leave Caption, Tag, or Search box so shortcuts work again"),
@@ -54,13 +55,15 @@ KEYBOARD_SHORTCUTS: list[tuple[str, list[tuple[str, str]]]] = [
     (
         "2. Book Layout",
         [
-            ("↑ / ←", "Go to previous page"),
-            ("↓ / →", "Go to next page"),
-            ("R", "Rotate selected or hovered photo 90° clockwise"),
+            ("↑ / ←", "Go to previous page (in Spread View, steps back to Unfolded Cover from Page 1)"),
+            ("↓ / →", "Go to next page / spread"),
+            ("Double-click (in Pages / Spread)", "Open that page or Cover & Spine in single-page edit mode"),
+            ("R", "Rotate selected or hovered photo 90° clockwise (including Cover photos)"),
             ("C", "Focus the Caption box for the active photo slot (or Story text box)"),
+            ("Ctrl+B / Ctrl+I / Ctrl+U", "Bold, Italic, or Underline text inside Photo Captions & Story boxes"),
             ("Enter (in Photo Caption)", "Finish typing and return focus to page (Shift+Enter for new line)"),
-            ("Shift + Drag (on photo)", "Enter crop mode, pan image, and reveal resize handles"),
-            ("Shift + Mouse Wheel", "Zoom photo crop in or out inside its slot"),
+            ("Shift + Drag (on photo)", "Enter crop mode, pan image, and reveal resize handles (works on Cover photos too)"),
+            ("Shift + Mouse Wheel", "Zoom photo crop in or out inside its slot or Cover zone"),
             ("Double-click (on slot)", "Enter crop mode on a photo, or jump into Story text editing"),
             ("Esc / Enter (crop mode)", "Exit crop mode"),
         ],
@@ -116,7 +119,7 @@ your <code>PhotoBook.json</code> project file.
 <ul>
   <li>Switch between <b>Gallery Grid (G)</b> for fast overview and <b>Filmstrip View (E)</b> for large previews.</li>
   <li>Select one or many photos (Ctrl/Shift-click) to batch-add tags, toggle <b>Include in Book (X)</b>, or rotate (<b>R</b> or hover ↺/↻ buttons).</li>
-  <li>Press <b>C</b> to jump straight into the <b>Caption / Description</b> box, type your caption, and press <b>Enter</b> to leave the box so arrow keys immediately advance to the next photo.</li>
+  <li>Press <b>C</b> to jump straight into the <b>Caption / Description</b> box, format emphasis with the <b>B</b> / <i>I</i> / <u>U</u> buttons (or <b>Ctrl+B</b>, <b>Ctrl+I</b>, <b>Ctrl+U</b>), and press <b>Enter</b> to leave the box so arrow keys or <b>Tab</b> immediately advance to the next photo.</li>
   <li>Photos with tags show a green <b>T</b> badge; photos with captions show a blue <b>C</b> badge.</li>
 </ul>
 
@@ -126,13 +129,18 @@ your <code>PhotoBook.json</code> project file.
   <li><b>Flip pages:</b> Use <b>↑ / ←</b> (previous page) and <b>↓ / →</b> (next page), click pages in the left sidebar, or drag pages up/down in the sidebar to reorder them.</li>
   <li><b>Crop &amp; rotate:</b> Hold <b>Shift</b> and drag a photo (or double-click it) to pan and resize its crop inside the frame. Hover any placed photo for quick <b>Rotate (↺/↻)</b>, <b>Date (DD-MM-YYYY)</b>, and <b>Family age</b> checkboxes.</li>
   <li><b>Family ages:</b> Manage family birthdates under <b>Edit → Family (Ages)…</b>. Ages are computed automatically from each photo's date — showing years and months up to 5 years old, and whole years from 5 onwards.</li>
-  <li><b>Story &amp; Title pages:</b> Pick a template under <i>Story &amp; Title Pages</i> (centered horizontally and vertically by default) to pair written memories with adjacent photo pages.</li>
+  <li><b>Title, Blank &amp; Story pages:</b> Pick <b>Title Page</b>, <b>Blank Page</b>, or a <i>Story &amp; Title</i> template for front-matter, clean breaks, and written memories. Page numbers follow traditional book pagination and can be toggled on or off per page via the <b>Page #</b> checkbox (automatically off on Title, Blank, Chapter, and Full Bleed pages).</li>
 </ul>
 
-<h3>Step 3: Book Format &amp; Publish PDF</h3>
+<h3>Step 3: Cover &amp; Spine, Spread View &amp; Publish for Print</h3>
 <ul>
-  <li>Customize page size (mm or inches), margins, gutters, fonts, colors, and page numbers under <b>Edit → Book Format Settings…</b> and save reusable presets for future books.</li>
-  <li>Click <b>Publish PDF</b> (<b>Ctrl+Shift+E</b>) to export a high-resolution print-ready PDF (150 / 300 / 600 DPI) with optional bleed and crop marks.</li>
+  <li><b>Unified Cover &amp; Spine Editor:</b> Click <b>Front Cover</b>, <b>Spine (12 mm)</b>, or <b>Back Cover</b> at the top of the Pages sidebar to design them with the exact same page editor, templates, rich text, drag-and-drop photos, crop/zoom, and <b>Page BG</b> color picker as interior pages. On the Spine, text automatically renders vertically along the spine and you can adjust the spine width (starting at 12 mm) right in the top bar.</li>
+  <li><b>Print Guides &amp; Spread View:</b> <b>Print Guides</b> are enabled by default so you can always see bleed, trim, and quiet-area safe zones (5 mm outer / 12 mm inner spine). Toggle <b>Spread View</b> to preview <b>Back Cover | Spine | Front Cover</b> together whenever a cover or spine is selected, or facing interior spreads (with clean white inside covers/endpapers). Double-click any section in the sidebar or spread preview to jump straight back to single-page editing.</li>
+  <li><b>Import Settings from Another Project:</b> Reuse your page size, margins, typography, cover/spine specs, family birthdates, and custom tags across books — without copying any photos or pages — from the <b>New Project</b> wizard or <b>File → Import Settings from Project…</b>.</li>
+  <li><b>Page Background Palette &amp; Smart Text Contrast:</b> Use the 1-click <b>BG</b> swatch buttons at the top of Book Layout (<b>White</b>, <b>Black</b>, and your book's <b>5-color palette</b>) to color any page, cover, or spine instantly. Click <b>Palette…</b> to choose from 10 curated 5-color print palettes or customize swatches. Font colors automatically switch between dark and light ink for high contrast on every background, with a 1-click <b>Text: Auto / Dark / Light</b> override right beside the swatches.</li>
+  <li><b>No Padding (Full Bleed) &amp; Overlay Captions:</b> Check <b>No Padding</b> next to <i>Photo Layouts</i> to remove all margins and photo gutters on any layout so photos fill the page edge-to-edge and extend into the print bleed. When enabled, photo captions render in a clean rectangular box in the lower-left corner of each photo (toggleable between <b>Dark</b> with white text and <b>Light</b> with dark text, for the whole page or per photo). Page numbers automatically hide on No-Padding pages (or appear in a matching corner badge if you re-enable <b>Page #</b>).</li>
+  <li><b>Full Bleed &amp; Live DPI:</b> Watch the live <b>Print resolution (DPI)</b> badge on selected photos to verify 300+ DPI at full-bleed print size.</li>
+  <li><b>Publish PDF (Ctrl+Shift+E):</b> Export print-ready <b>Interior</b>, <b>Front Cover</b>, <b>Back Cover</b>, and separate <b>Spine</b> PDFs (plus an optional Combined Cover Wrap PDF) in one click — with preflight checks (300 DPI, quiet margins, spine width, multiple-of-4 page count), optional automatic blank-page padding to a multiple of 4, and exact PDF <code>TrimBox</code> and <code>BleedBox</code> metadata.</li>
 </ul>
 """
 

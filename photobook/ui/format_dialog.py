@@ -306,6 +306,7 @@ class BookFormatDialog(QDialog):
             self.preset_combo.addItem(f"Saved: {fmt.name} ({path.name})")
 
     def _load_format_into_ui(self, fmt: BookFormat) -> None:
+        self._format = fmt.clone()
         self._syncing_dims = True
         self.name_edit.setText(fmt.name)
         self.w_mm.setValue(fmt.page_width_mm)
@@ -415,6 +416,8 @@ class BookFormatDialog(QDialog):
             background_color=self.bg_btn.hex_color,
             title_color=self.title_color_btn.hex_color,
             caption_color=self.caption_color_btn.hex_color,
+            palette_name=self._format.palette_name,
+            palette_colors=list(self._format.palette_colors),
             bleed_mm=self.bleed_spin.value(),
         )
 

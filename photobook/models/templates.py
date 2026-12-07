@@ -33,6 +33,8 @@ class PageTemplate:
     slots: tuple[SlotSpec, ...]
     full_bleed: bool = False
     inset_fraction: float = 0.0  # Extra proportional inset inside content area
+    hide_page_number_by_default: bool = False
+    hide_page_title_by_default: bool = False
     category: str = "Photos"  # "Photos" or "Story & Titles"
 
     @property
@@ -48,15 +50,8 @@ PAGE_TEMPLATES: tuple[PageTemplate, ...] = (
     PageTemplate(
         id="single_full",
         name="Single Full",
-        description="One large feature photograph filling the content area",
+        description="One large feature photograph filling the page (enable No Padding for full bleed)",
         slots=(SlotSpec(0.0, 0.0, 1.0, 1.0),),
-    ),
-    PageTemplate(
-        id="single_classic",
-        name="Single Framed",
-        description="One centered photograph with generous classic matting",
-        slots=(SlotSpec(0.0, 0.0, 1.0, 1.0),),
-        inset_fraction=0.09,
     ),
     PageTemplate(
         id="two_side_by_side",
@@ -142,6 +137,25 @@ PAGE_TEMPLATES: tuple[PageTemplate, ...] = (
     ),
     # Story & Title Page Templates
     PageTemplate(
+        id="title_page",
+        name="Title Page",
+        description="Classic opening book title page with centered title, divider rule, and subtitle (no page number)",
+        slots=(SlotSpec(0.0, 0.0, 1.0, 1.0, kind="text", valign="center"),),
+        inset_fraction=0.08,
+        hide_page_number_by_default=True,
+        hide_page_title_by_default=True,
+        category="Story & Titles",
+    ),
+    PageTemplate(
+        id="blank_page",
+        name="Blank Page",
+        description="Clean unnumbered blank page (ideal for Page 2 behind a Title Page or signature padding)",
+        slots=(),
+        hide_page_number_by_default=True,
+        hide_page_title_by_default=True,
+        category="Story & Titles",
+    ),
+    PageTemplate(
         id="story_full",
         name="Story Page",
         description="Full-page story layout for writing memories to accompany adjacent photo pages",
@@ -152,9 +166,11 @@ PAGE_TEMPLATES: tuple[PageTemplate, ...] = (
     PageTemplate(
         id="chapter_title",
         name="Chapter Title",
-        description="Centered chapter or section divider with title and introduction text",
+        description="Centered chapter or section divider with title and introduction text (no page number)",
         slots=(SlotSpec(0.0, 0.0, 1.0, 1.0, kind="text", valign="center"),),
         inset_fraction=0.08,
+        hide_page_number_by_default=True,
+        hide_page_title_by_default=True,
         category="Story & Titles",
     ),
     PageTemplate(
@@ -193,8 +209,16 @@ PAGE_TEMPLATES: tuple[PageTemplate, ...] = (
 _TEMPLATE_BY_ID: dict[str, PageTemplate] = {t.id: t for t in PAGE_TEMPLATES}
 
 
+_LEGACY_TEMPLATE_ALIASES: dict[str, str] = {
+    "full_bleed": "single_full",
+    "single_classic": "single_full",
+    "single_framed": "single_full",
+}
+
+
 def get_template(template_id: str) -> PageTemplate:
-    return _TEMPLATE_BY_ID.get(template_id, PAGE_TEMPLATES[0])
+    resolved = _LEGACY_TEMPLATE_ALIASES.get(template_id, template_id)
+    return _TEMPLATE_BY_ID.get(resolved, PAGE_TEMPLATES[0])
 
 
 def compute_slot_rect(

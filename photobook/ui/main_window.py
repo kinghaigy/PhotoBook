@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..models.album import DEFAULT_PROJECT_FILENAME, AlbumProject, PhotoItem
+from ..models.album import DEFAULT_PROJECT_FILENAME, AlbumProject, PhotoItem, extract_project_settings
 from ..models.recent_projects import RecentProjectsStore
 from ..services.folder_scanner import ExternalImportWorker, FolderScannerWorker
 from ..services.image_cache import ImageCache
@@ -39,10 +39,13 @@ from .export_dialog import ExportPdfDialog
 from .family_dialog import FamilyDialog
 from .format_dialog import BookFormatDialog
 from .help_dialog import HelpDialog
-from .launcher_dialog import NewProjectDialog, ProjectLauncherDialog
+from .launcher_dialog import ImportSettingsDialog, NewProjectDialog, ProjectLauncherDialog
 from .organize_view import OrganizeView
 from .path_fixer_dialog import PathFixerDialog
 from .theme import apply_app_stylesheet, theme_icon
+
+
+_KEY_PRESS = QEvent.Type.KeyPress
 
 
 class MainWindow(QMainWindow):
@@ -133,6 +136,17 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        self.import_settings_act = QAction(
+            theme_icon("document-import", "document-open"), "&Import Settings from Project…", self
+        )
+        self.import_settings_act.setToolTip(
+            "Copy book format, typography, cover/spine specs, family birthdates, and tags from another PhotoBook.json (without copying photos or pages)"
+        )
+        self.import_settings_act.triggered.connect(lambda: self.import_settings_from_project())
+        file_menu.addAction(self.import_settings_act)
+
+        file_menu.addSeparator()
+
         export_act = QAction(theme_icon("document-export", "application-pdf"), "&Publish PDF…", self)
         export_act.setShortcut(QKeySequence("Ctrl+Shift+E"))
         export_act.triggered.connect(self.open_export_dialog)
@@ -161,6 +175,10 @@ class MainWindow(QMainWindow):
         fmt_act = QAction(theme_icon("configure"), "Book &Format Settings…", self)
         fmt_act.triggered.connect(self.open_format_dialog)
         edit_menu.addAction(fmt_act)
+
+        cover_act = QAction(theme_icon("book", "view-pages-facing"), "&Cover && Spine Designer…", self)
+        cover_act.triggered.connect(self.open_cover_dialog)
+        edit_menu.addAction(cover_act)
 
         fam_act = QAction(theme_icon("user-group-properties", "system-users"), "&Family (Ages)…", self)
         fam_act.triggered.connect(self.open_family_dialog)
@@ -356,11 +374,15 @@ class MainWindow(QMainWindow):
         self._setup_folder_watcher()
         self.start_folder_scan(quiet=True)
 
-    def import_external_files(self, paths: list[Path], target_slot: int | None = None) -> None:
+    def import_external_files(
+        self,
+        paths: list[Path],
+        target_slot: int | None = None,
+    ) -> None:
         """
         Import external image files/folders (filtering out non-images).
         - Solo mode: links files in place via absolute paths (never copies).
-        - Collaborative mode: copies images into project root_dir next to PhotoBook.json and stores relative paths.
+        - Portable mode: copies images into project root_dir next to PhotoBook.json and stores relative paths.
         """
         if not paths:
             return
@@ -593,9 +615,10 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event) -> bool:
         """Handle Organize navigation/shortcuts and global R rotate hotkey unless typing in a text field."""
+        if event.type() != _KEY_PRESS:
+            return False
         if (
-            event.type() == QEvent.Type.KeyPress
-            and self.isVisible()
+            self.isVisible()
             and QApplication.activeModalWidget() is None
             and QApplication.activePopupWidget() is None
         ):
@@ -652,7 +675,7 @@ class MainWindow(QMainWindow):
                                 self.book_view.navigate_pages(1)
                                 return True
                             if key == Qt.Key.Key_R:
-                                if self.book_view.canvas.rotate_active_photo(90):
+                                if self.book_view.rotate_active_photo(90):
                                     return True
                             if key == Qt.Key.Key_C:
                                 if self.book_view.focus_caption_editor():
@@ -780,6 +803,74 @@ class MainWindow(QMainWindow):
             self._project.book_format = dlg.result_format()
             self.book_view.refresh_from_project()
             self._on_project_mutated()
+
+    def open_cover_dialog(self) -> None:
+        self.switch_workflow(1)
+        self.book_view.select_cover_mode()
+
+    def import_settings_from_project(
+        self,
+        source_path: Path | None = None,
+        *,
+        confirm_dialog: bool = True,
+    ) -> bool:
+        """Import book format, cover specs, family members, and custom tags from another PhotoBook.json."""
+        if source_path is None:
+            start_dir = str(self._project.root_dir) if self._project.project_file else str(Path.home())
+            chosen, _ = QFileDialog.getOpenFileName(
+                self,
+                "Import Book Settings from Project",
+                start_dir,
+                "Photobook Project (*.json)",
+            )
+            if not chosen:
+                return False
+            source_path = Path(chosen)
+
+        try:
+            bundle = extract_project_settings(source_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Settings Failed", f"Could not read settings from:\n{source_path}\n\n{exc}")
+            return False
+
+        inc_fmt = True
+        inc_cov = True
+        inc_ppl = True
+        inc_tags = True
+        if confirm_dialog:
+            dlg = ImportSettingsDialog(bundle, self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return False
+            inc_fmt = dlg.format_chk.isChecked()
+            inc_cov = dlg.cover_chk.isChecked()
+            inc_ppl = dlg.people_chk.isChecked()
+            inc_tags = dlg.tags_chk.isChecked()
+            if not (inc_fmt or inc_cov or inc_ppl or inc_tags):
+                return False
+
+        stats = self._project.apply_imported_settings(
+            bundle,
+            include_format=inc_fmt,
+            include_cover_settings=inc_cov,
+            include_people=inc_ppl,
+            include_tags=inc_tags,
+            apply_cover_templates=False,
+        )
+        self.organize_view.refresh_from_project()
+        self.book_view.refresh_from_project()
+        self._on_project_mutated()
+        parts: list[str] = []
+        if stats["format"]:
+            parts.append("book format")
+        if stats["cover"]:
+            parts.append("cover/spine specs")
+        if stats["people_added"]:
+            parts.append(f"{stats['people_added']} family member(s)")
+        if stats["tags_added"]:
+            parts.append(f"{stats['tags_added']} tag(s)")
+        summary = ", ".join(parts) if parts else "settings"
+        self.status_label.setText(f"Imported {summary} from “{bundle.source_name}” (Undo with Ctrl+Z).")
+        return True
 
     def open_family_dialog(self) -> None:
         dlg = FamilyDialog(self._project.people, self)

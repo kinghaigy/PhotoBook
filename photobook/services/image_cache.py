@@ -5,9 +5,20 @@ from __future__ import annotations
 from collections import OrderedDict
 import os
 from pathlib import Path
+import time
 
 from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QImageReader, QPixmap, QTransform
+
+_DIM_BUCKETS: tuple[int, ...] = (256, 384, 640, 1024, 1600)
+
+
+def bucket_dim(desired_dim: int) -> int:
+    """Quantize requested preview dimensions into clean cache buckets to avoid resize decode storms."""
+    for b in _DIM_BUCKETS:
+        if desired_dim <= b:
+            return b
+    return _DIM_BUCKETS[-1]
 
 
 def apply_rotation_image(img: QImage, rotation: int) -> QImage:
@@ -78,9 +89,12 @@ class ImageCache(QObject):
         self._cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
         self._rotated_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
         self._pending: set[tuple[str, int]] = set()
+        self._exists_cache: dict[str, tuple[bool, float]] = {}
         self._burst_total = 0
         self._burst_done = 0
         self._queue_notify_scheduled = False
+        self._loaded_notify_scheduled = False
+        self._last_loaded: tuple[str, int] = ("", 0)
         # Dedicated thread pool capped slightly below CPU count so GUI stays silky smooth
         self._pool = QThreadPool(self)
         cpu = os.cpu_count() or 4
@@ -102,9 +116,23 @@ class ImageCache(QObject):
         self._cache.clear()
         self._rotated_cache.clear()
         self._pending.clear()
+        self._exists_cache.clear()
         self._burst_total = 0
         self._burst_done = 0
         self._schedule_queue_notify()
+
+    def is_file_cached(self, path: Path, ttl_seconds: float = 5.0) -> bool:
+        """Fast TTL-cached file-existence check so paint() never stalls on repeated stat() syscalls."""
+        path_str = str(path)
+        now = time.monotonic()
+        cached = self._exists_cache.get(path_str)
+        if cached is not None and (now - cached[1]) < ttl_seconds:
+            return cached[0]
+        exists = path.is_file()
+        self._exists_cache[path_str] = (exists, now)
+        if len(self._exists_cache) > 4000:
+            self._exists_cache.clear()
+        return exists
 
     def pending_count(self) -> int:
         return len(self._pending)
@@ -126,13 +154,17 @@ class ImageCache(QObject):
 
     def get_pixmap(self, path: Path, max_dim: int = 360, *, sync: bool = False, rotation: int = 0) -> QPixmap | None:
         """Return cached QPixmap (optionally rotated) or schedule async load (unless sync=True)."""
+        max_dim = bucket_dim(max_dim)
         path_str = str(path)
         key = (path_str, max_dim)
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._rotate_cached(path_str, max_dim, self._cache[key], rotation)
 
-        if not path.is_file():
+        if key in self._pending:
+            return None
+
+        if not self.is_file_cached(path):
             return None
 
         if sync:
@@ -143,16 +175,16 @@ class ImageCache(QObject):
             self._store(key, pm)
             return self._rotate_cached(path_str, max_dim, pm, rotation)
 
-        if key not in self._pending:
-            self._pending.add(key)
-            self._burst_total += 1
-            self._schedule_queue_notify()
-            task = _ImageLoadTask(path_str, max_dim, self._signals)
-            self._pool.start(task)
+        self._pending.add(key)
+        self._burst_total += 1
+        self._schedule_queue_notify()
+        task = _ImageLoadTask(path_str, max_dim, self._signals)
+        self._pool.start(task)
         return None
 
     def get_best_available(self, path: Path, desired_dim: int, *, rotation: int = 0) -> QPixmap | None:
         """Return exact cached size or a smaller/larger cached fallback while desired loads."""
+        desired_dim = bucket_dim(desired_dim)
         exact = self.get_pixmap(path, desired_dim, sync=False, rotation=rotation)
         if exact is not None:
             return exact
@@ -172,6 +204,10 @@ class ImageCache(QObject):
         while len(self._cache) > self._max_entries:
             self._cache.popitem(last=False)
 
+    def _emit_image_loaded(self) -> None:
+        self._loaded_notify_scheduled = False
+        self.image_loaded.emit(self._last_loaded[0], self._last_loaded[1])
+
     def _on_loaded(self, path_str: str, max_dim: int, img: QImage) -> None:
         key = (path_str, max_dim)
         was_pending = key in self._pending
@@ -179,10 +215,15 @@ class ImageCache(QObject):
         if not img.isNull():
             pm = QPixmap.fromImage(img)
             self._store(key, pm)
+            self._exists_cache[path_str] = (True, time.monotonic())
         if was_pending:
             self._burst_done += 1
             if not self._pending:
                 self._burst_done = 0
                 self._burst_total = 0
             self._schedule_queue_notify()
-        self.image_loaded.emit(path_str, max_dim)
+        # Coalesce rapid bursts of decoded thumbnails (~60 fps) to prevent repaint storms on resize/maximize
+        self._last_loaded = (path_str, max_dim)
+        if not self._loaded_notify_scheduled:
+            self._loaded_notify_scheduled = True
+            QTimer.singleShot(16, self._emit_image_loaded)

@@ -70,8 +70,12 @@ class TestModels(unittest.TestCase):
         photo_tmpls = [t for t in PAGE_TEMPLATES if t.category == "Photos"]
         story_tmpls = [t for t in PAGE_TEMPLATES if t.category == "Story & Titles"]
         self.assertGreaterEqual(len(photo_tmpls), 5)
-        self.assertLessEqual(len(photo_tmpls), 10)
+        self.assertLessEqual(len(photo_tmpls), 12)
         self.assertGreaterEqual(len(story_tmpls), 4)
+        self.assertNotIn("full_bleed", {t.id for t in PAGE_TEMPLATES})
+        self.assertNotIn("single_classic", {t.id for t in PAGE_TEMPLATES})
+        self.assertEqual(get_template("full_bleed").id, "single_full")
+        self.assertEqual(get_template("single_classic").id, "single_full")
         grid = get_template("grid_2x2")
         self.assertEqual(grid.slot_count, 4)
         gutter = 10.0

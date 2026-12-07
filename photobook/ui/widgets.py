@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, pyqtProperty
-from PyQt6.QtGui import QColor, QPainter, QPalette, QPen
-from PyQt6.QtWidgets import QAbstractButton, QWidget
+from PyQt6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QTextCharFormat
+from PyQt6.QtWidgets import QAbstractButton, QHBoxLayout, QPushButton, QTextEdit, QWidget
 
+from ..models.rich_text import document_to_rich_text, rich_text_to_html
 from .theme import blend_colors, is_dark_palette
 
 
@@ -103,3 +104,161 @@ class ToggleSwitch(QAbstractButton):
         painter.drawEllipse(thumb_rect)
 
         painter.end()
+
+
+class RichTextEdit(QTextEdit):
+    """QTextEdit supporting clean inline Bold (Ctrl+B), Italic (Ctrl+I), and Underline (Ctrl+U)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._toolbar: RichTextToolbar | None = None
+        self.setAcceptRichText(True)
+        self.setTabChangesFocus(True)
+
+    def attach_toolbar(self, toolbar: RichTextToolbar) -> None:
+        self._toolbar = toolbar
+        toolbar.setEnabled(self.isEnabled())
+
+    def setEnabled(self, enabled: bool) -> None:
+        super().setEnabled(enabled)
+        if self._toolbar is not None:
+            self._toolbar.setEnabled(enabled)
+
+    def to_rich_text(self) -> str:
+        """Serialize content to minimal inline markup (<b>, <i>, <u>) or plain text when unformatted."""
+        return document_to_rich_text(self.document())
+
+    def set_rich_text(self, value: str) -> None:
+        """Load stored plain or inline-formatted text without leaving stale character formats."""
+        value = value or ""
+        if self.to_rich_text() == value:
+            return
+        prev = self.blockSignals(True)
+        self.clear()
+        self.setCurrentCharFormat(QTextCharFormat())
+        if value:
+            self.setHtml(rich_text_to_html(value))
+        self.blockSignals(prev)
+        if self._toolbar is not None:
+            self._toolbar.sync_from_editor()
+
+    def is_bold(self) -> bool:
+        return self.currentCharFormat().fontWeight() >= QFont.Weight.Bold
+
+    def is_italic(self) -> bool:
+        return self.currentCharFormat().fontItalic()
+
+    def is_underline(self) -> bool:
+        return self.currentCharFormat().fontUnderline()
+
+    def _apply_char_format(self, fmt: QTextCharFormat) -> None:
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            cursor.mergeCharFormat(fmt)
+            self.setTextCursor(cursor)
+        self.mergeCurrentCharFormat(fmt)
+        if self._toolbar is not None:
+            self._toolbar.sync_from_editor()
+
+    def toggle_bold(self) -> None:
+        fmt = QTextCharFormat()
+        fmt.setFontWeight(QFont.Weight.Normal if self.is_bold() else QFont.Weight.Bold)
+        self._apply_char_format(fmt)
+
+    def toggle_italic(self) -> None:
+        fmt = QTextCharFormat()
+        fmt.setFontItalic(not self.is_italic())
+        self._apply_char_format(fmt)
+
+    def toggle_underline(self) -> None:
+        fmt = QTextCharFormat()
+        fmt.setFontUnderline(not self.is_underline())
+        self._apply_char_format(fmt)
+
+    def insertFromMimeData(self, source) -> None:
+        """Strip external fonts/colors when pasting from other apps so book styling stays consistent."""
+        if source is not None and source.hasText():
+            self.insertPlainText(source.text())
+        else:
+            super().insertFromMimeData(source)
+
+    def keyPressEvent(self, event) -> None:
+        mods = event.modifiers()
+        ctrl_only = mods == Qt.KeyboardModifier.ControlModifier
+        if ctrl_only:
+            key = event.key()
+            if key == Qt.Key.Key_B:
+                self.toggle_bold()
+                event.accept()
+                return
+            if key == Qt.Key.Key_I:
+                self.toggle_italic()
+                event.accept()
+                return
+            if key == Qt.Key.Key_U:
+                self.toggle_underline()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
+class RichTextToolbar(QWidget):
+    """Compact B / I / U formatting strip attached to a RichTextEdit."""
+
+    def __init__(self, editor: RichTextEdit, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._editor = editor
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+
+        self.bold_btn = self._make_btn("B", "Bold (Ctrl+B)", bold=True)
+        self.bold_btn.clicked.connect(editor.toggle_bold)
+
+        self.italic_btn = self._make_btn("I", "Italic (Ctrl+I)", italic=True)
+        self.italic_btn.clicked.connect(editor.toggle_italic)
+
+        self.underline_btn = self._make_btn("U", "Underline (Ctrl+U)", underline=True)
+        self.underline_btn.clicked.connect(editor.toggle_underline)
+
+        lay.addWidget(self.bold_btn)
+        lay.addWidget(self.italic_btn)
+        lay.addWidget(self.underline_btn)
+        lay.addStretch()
+
+        editor.attach_toolbar(self)
+        editor.currentCharFormatChanged.connect(lambda _fmt: self.sync_from_editor())
+        editor.cursorPositionChanged.connect(self.sync_from_editor)
+        editor.selectionChanged.connect(self.sync_from_editor)
+        self.sync_from_editor()
+
+    def _make_btn(
+        self,
+        text: str,
+        tooltip: str,
+        *,
+        bold: bool = False,
+        italic: bool = False,
+        underline: bool = False,
+    ) -> QPushButton:
+        btn = QPushButton(text, self)
+        btn.setCheckable(True)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setFixedSize(26, 22)
+        btn.setToolTip(tooltip)
+        f = QFont(btn.font())
+        f.setBold(bold)
+        f.setItalic(italic)
+        f.setUnderline(underline)
+        btn.setFont(f)
+        return btn
+
+    def sync_from_editor(self) -> None:
+        for btn, state in (
+            (self.bold_btn, self._editor.is_bold()),
+            (self.italic_btn, self._editor.is_italic()),
+            (self.underline_btn, self._editor.is_underline()),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(state)
+            btn.blockSignals(False)

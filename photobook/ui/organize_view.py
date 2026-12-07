@@ -45,6 +45,7 @@ from PyQt6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -57,6 +58,7 @@ from ..models.album import (
     format_display_date,
     format_short_date,
 )
+from ..models.rich_text import rich_text_to_plain
 from ..services.image_cache import ImageCache
 from .drag_drop import (
     accept_external_drop_event,
@@ -65,7 +67,7 @@ from .drag_drop import (
     has_external_file_mime,
 )
 from .theme import blend_colors, is_dark_palette, theme_icon
-from .widgets import ToggleSwitch
+from .widgets import RichTextEdit, RichTextToolbar, ToggleSwitch
 
 PHOTO_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -349,8 +351,9 @@ class PhotoListModel(QAbstractListModel):
             tags_str = ", ".join(photo.tags) if photo.tags else "No tags"
             status = "Included" if photo.included else "Excluded"
             tip = f"{photo.rel_path}\nDate: {format_display_date(photo.effective_date)}\nStatus: {status}\nTags: {tags_str}"
-            if photo.caption:
-                tip += f"\nCaption: {photo.caption}"
+            plain_cap = rich_text_to_plain(photo.caption).strip()
+            if plain_cap:
+                tip += f"\nCaption: {plain_cap}"
             return tip
         return None
 
@@ -443,7 +446,7 @@ class PhotoCardDelegate(QStyledItemDelegate):
         painter.fillRect(thumb_box, well_bg)
 
         abs_path = project.resolve_photo_path(photo.rel_path)
-        is_missing = not abs_path.is_file()
+        is_missing = not self._cache.is_file_cached(abs_path)
         pm = (
             None
             if is_missing
@@ -495,7 +498,8 @@ class PhotoCardDelegate(QStyledItemDelegate):
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "Excluded" if not self._compact else "✕")
 
         # Top-left badges: 'T' = Tagged, 'C' = Captioned
-        if not is_missing and (photo.tags or photo.caption.strip()):
+        has_caption_text = bool(rich_text_to_plain(photo.caption).strip())
+        if not is_missing and (photo.tags or has_caption_text):
             bx = thumb_box.left() + 4
             by = thumb_box.top() + 4
             bf = QFont(option.font)
@@ -512,7 +516,7 @@ class PhotoCardDelegate(QStyledItemDelegate):
                 painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, "T")
                 bx += 21
 
-            if photo.caption.strip():
+            if has_caption_text:
                 cap_rect = QRectF(bx, by, 18, 18)
                 painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 220))
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -1060,16 +1064,22 @@ class OrganizeView(QWidget):
         self.tags_flow.setContentsMargins(0, 2, 0, 2)
         insp.addWidget(self.tags_container)
 
-        # Caption section
+        # Caption section with compact Bold / Italic / Underline toolbar
+        cap_hdr_row = QHBoxLayout()
         cap_label = QLabel("Caption / Description")
         cap_label.setObjectName("SectionTitle")
-        insp.addWidget(cap_label)
+        cap_hdr_row.addWidget(cap_label)
+        cap_hdr_row.addStretch()
 
-        self.caption_edit = QPlainTextEdit()
+        self.caption_edit = RichTextEdit()
         self.caption_edit.setPlaceholderText("Write a caption or story for this photo…")
         self.caption_edit.setMinimumHeight(110)
         self.caption_edit.setMaximumHeight(180)
         self.caption_edit.textChanged.connect(self._on_caption_changed)
+
+        self.caption_toolbar = RichTextToolbar(self.caption_edit)
+        cap_hdr_row.addWidget(self.caption_toolbar)
+        insp.addLayout(cap_hdr_row)
         insp.addWidget(self.caption_edit)
 
         self.caption_hint = QLabel(
@@ -1121,7 +1131,7 @@ class OrganizeView(QWidget):
 
     def _is_typing_in_text_field(self) -> bool:
         focus = self.focusWidget()
-        return isinstance(focus, (QLineEdit, QPlainTextEdit))
+        return isinstance(focus, (QLineEdit, QPlainTextEdit, QTextEdit))
 
     def _shortcut_toggle_included(self) -> None:
         if not self._is_typing_in_text_field():
@@ -1355,9 +1365,13 @@ class OrganizeView(QWidget):
         self.grid_view.doItemsLayout()
 
     def _on_image_loaded(self, _path_str: str, _max_dim: int) -> None:
-        self.grid_view.viewport().update()
-        self.filmstrip_view.viewport().update()
-        self.loupe.update()
+        if not self.isVisible():
+            return
+        if self.view_stack.currentIndex() == 0:
+            self.grid_view.viewport().update()
+        else:
+            self.filmstrip_view.viewport().update()
+            self.loupe.update()
 
     def _scroll_filmstrip_to_current(self) -> None:
         cur = self.filmstrip_view.currentIndex()
@@ -1436,7 +1450,7 @@ class OrganizeView(QWidget):
             self.include_switch.set_state(False, mixed=False)
             self.include_status_lbl.setText("Press X to toggle inclusion")
             self.caption_edit.setEnabled(False)
-            self.caption_edit.setPlainText("")
+            self.caption_edit.set_rich_text("")
         elif len(selected) == 1:
             photo = selected[0]
             self.sel_title.setText(photo.filename)
@@ -1453,8 +1467,7 @@ class OrganizeView(QWidget):
                 "Included  •  Press X to toggle" if photo.included else "Excluded  •  Press X to toggle"
             )
             self.caption_edit.setEnabled(True)
-            if self.caption_edit.toPlainText() != photo.caption:
-                self.caption_edit.setPlainText(photo.caption)
+            self.caption_edit.set_rich_text(photo.caption)
         else:
             inc_count = sum(1 for p in selected if p.included)
             self.sel_title.setText(f"{len(selected)} Photos Selected")
@@ -1472,7 +1485,7 @@ class OrganizeView(QWidget):
                 self.include_switch.set_state(False, mixed=True)
                 self.include_status_lbl.setText(f"Mixed ({inc_count}/{len(selected)} included)  •  X toggles")
             self.caption_edit.setEnabled(False)
-            self.caption_edit.setPlainText("")
+            self.caption_edit.set_rich_text("")
             self.caption_edit.setPlaceholderText("Select a single photo to edit its caption…")
 
         self._rebuild_tag_chips(selected)
@@ -1615,7 +1628,7 @@ class OrganizeView(QWidget):
         selected = self.selected_photos()
         if len(selected) != 1:
             return
-        new_text = self.caption_edit.toPlainText()
+        new_text = self.caption_edit.to_rich_text()
         if selected[0].caption != new_text:
             selected[0].caption = new_text
             self.model.notify_rows_changed()

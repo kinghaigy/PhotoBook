@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import QAbstractListModel, QEvent, QMimeData, QModelIndex, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListView,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -30,16 +36,40 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..models.album import AlbumProject, BookPage, format_dd_mm_yyyy, format_display_date
+from ..models.album import (
+    PAGE_IDX_BACK_COVER,
+    PAGE_IDX_FRONT_COVER,
+    PAGE_IDX_SPINE,
+    AlbumProject,
+    BookCoverSpec,
+    BookPage,
+    format_dd_mm_yyyy,
+    format_display_date,
+)
+from ..models.book_format import normalize_palette_colors
 from ..models.templates import PAGE_TEMPLATES, get_template
 from ..services.image_cache import ImageCache
 from ..services.page_renderer import PageRenderer
-from .page_canvas import PageCanvas
+from ..services.preflight import compute_slot_effective_dpi
+from .page_canvas import PageCanvas, SpreadPreviewWidget
+from .palette_dialog import PalettePickerDialog, make_swatch_button_stylesheet
 from .photo_tray import PhotoTray
 from .theme import blend_colors, is_dark_palette, make_template_icon, theme_icon
+from .widgets import RichTextEdit, RichTextToolbar
 
 
 MIME_PAGE_ROW = "application/x-photobook-page-row"
+
+
+class _CoverPartButton(QPushButton):
+    """Checkable sidebar button for Front Cover / Spine / Back Cover supporting double-click to edit."""
+
+    double_clicked = pyqtSignal()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+        super().mouseDoubleClickEvent(event)
 
 
 class _PagesListModel(QAbstractListModel):
@@ -235,8 +265,9 @@ class BookView(QWidget):
         self._project: AlbumProject | None = None
         self._cache = image_cache
         self._cache.image_loaded.connect(self._on_image_loaded)
-        self._current_page_idx: int = 0
+        self._current_page_idx: int = 0  # 0..N-1 interior, -1 Front Cover, -2 Spine, -3 Back Cover
         self._updating_controls = False
+        self._last_icon_palette_key: tuple[str, str, str, str] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -247,17 +278,104 @@ class BookView(QWidget):
         topbar.setObjectName("HeaderBar")
         tb = QHBoxLayout(topbar)
         tb.setContentsMargins(12, 7, 12, 7)
-        tb.setSpacing(10)
+        tb.setSpacing(8)
 
         self.show_title_chk = QCheckBox("Page Title:")
         self.show_title_chk.toggled.connect(self._on_title_toggled)
         tb.addWidget(self.show_title_chk)
 
         self.page_title_edit = QLineEdit()
-        self.page_title_edit.setPlaceholderText("Add an optional title for this page (e.g. Summer on the Farm)…")
-        self.page_title_edit.setMaximumWidth(360)
+        self.page_title_edit.setPlaceholderText("Add an optional title for this page…")
+        self.page_title_edit.setMaximumWidth(220)
         self.page_title_edit.textEdited.connect(self._on_title_edited)
         tb.addWidget(self.page_title_edit, 1)
+
+        self.show_page_num_chk = QCheckBox("Page #")
+        self.show_page_num_chk.setToolTip(
+            "Show page number on this page (automatically off for Cover, Spine, Title Page, Chapter Title, No Padding, and Blank Page)"
+        )
+        self.show_page_num_chk.toggled.connect(self._on_page_num_toggled)
+        tb.addWidget(self.show_page_num_chk)
+
+        # Single-click Page BG swatch bar: White, Black, 5 active Book Palette colors, Palette picker, and Text Contrast toggle
+        bg_bar = QWidget()
+        bg_row = QHBoxLayout(bg_bar)
+        bg_row.setContentsMargins(0, 0, 0, 0)
+        bg_row.setSpacing(4)
+
+        bg_lbl = QLabel("BG:")
+        bg_lbl.setObjectName("MutedLabel")
+        bg_row.addWidget(bg_lbl)
+
+        self.bg_white_btn = QPushButton()
+        self.bg_white_btn.setFixedSize(22, 22)
+        self.bg_white_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.bg_white_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bg_white_btn.setToolTip("White background (#FFFFFF)")
+        self.bg_white_btn.clicked.connect(lambda: self._apply_page_bg_color("#FFFFFF"))
+        bg_row.addWidget(self.bg_white_btn)
+
+        self.bg_black_btn = QPushButton()
+        self.bg_black_btn.setFixedSize(22, 22)
+        self.bg_black_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.bg_black_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bg_black_btn.setToolTip("Black background (#000000)")
+        self.bg_black_btn.clicked.connect(lambda: self._apply_page_bg_color("#000000"))
+        bg_row.addWidget(self.bg_black_btn)
+
+        bg_row.addSpacing(3)
+
+        self.palette_swatch_btns: list[QPushButton] = []
+        for idx in range(5):
+            sw_btn = QPushButton()
+            sw_btn.setFixedSize(22, 22)
+            sw_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            sw_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw_btn.clicked.connect(lambda _c=False, i=idx: self._apply_palette_swatch(i))
+            self.palette_swatch_btns.append(sw_btn)
+            bg_row.addWidget(sw_btn)
+
+        self.palette_picker_btn = QPushButton(theme_icon("color-management", "fill-color"), "Palette…")
+        self.palette_picker_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.palette_picker_btn.setToolTip("Choose a 5-color book palette from popular presets or pick a custom color")
+        self.palette_picker_btn.clicked.connect(self._open_palette_picker)
+        bg_row.addWidget(self.palette_picker_btn)
+
+        self.text_contrast_btn = QPushButton("Text: Auto")
+        self.text_contrast_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.text_contrast_btn.setToolTip(
+            "Font contrast on this page (Auto adapts to light/dark backgrounds — click to cycle Auto / Dark / Light)"
+        )
+        self.text_contrast_btn.clicked.connect(self._cycle_text_color_mode)
+        bg_row.addWidget(self.text_contrast_btn)
+
+        tb.addWidget(bg_bar)
+
+        # Compact Spine Width controls (visible when Spine is selected)
+        self.spine_width_widget = QWidget()
+        sw_row = QHBoxLayout(self.spine_width_widget)
+        sw_row.setContentsMargins(0, 0, 0, 0)
+        sw_row.setSpacing(4)
+        sw_lbl = QLabel("Spine:")
+        sw_lbl.setObjectName("MutedLabel")
+        sw_row.addWidget(sw_lbl)
+        self.spine_width_spin = QDoubleSpinBox()
+        self.spine_width_spin.setRange(3.0, 80.0)
+        self.spine_width_spin.setDecimals(1)
+        self.spine_width_spin.setSingleStep(0.5)
+        self.spine_width_spin.setSuffix(" mm")
+        self.spine_width_spin.setValue(12.0)
+        self.spine_width_spin.setToolTip("Spine width in mm (12 mm starting point; check your printer's spine calculator)")
+        self.spine_width_spin.valueChanged.connect(self._on_spine_width_changed)
+        sw_row.addWidget(self.spine_width_spin)
+        est_spine_btn = QPushButton("Est.")
+        est_spine_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        est_spine_btn.setFixedWidth(40)
+        est_spine_btn.setToolTip("Estimate spine width from interior page count (~150 gsm stock)")
+        est_spine_btn.clicked.connect(self._estimate_spine_width)
+        sw_row.addWidget(est_spine_btn)
+        self.spine_width_widget.setVisible(False)
+        tb.addWidget(self.spine_width_widget)
 
         tb.addStretch()
 
@@ -265,14 +383,20 @@ class BookView(QWidget):
         self.size_badge.setObjectName("MutedLabel")
         tb.addWidget(self.size_badge)
 
-        fam_btn = QPushButton(theme_icon("user-group-properties", "system-users"), "Family…")
-        fam_btn.setToolTip("Manage family birthdates for automatic photo ages")
-        fam_btn.clicked.connect(self.open_family_requested.emit)
-        tb.addWidget(fam_btn)
+        self.print_guides_btn = QPushButton(theme_icon("view-grid", "draw-rectangle"), "Print Guides")
+        self.print_guides_btn.setCheckable(True)
+        self.print_guides_btn.setChecked(True)
+        self.print_guides_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.print_guides_btn.setToolTip("Show non-printing Bleed, Trim, and Safe Zone (5 mm / 12 mm spine) guides")
+        self.print_guides_btn.toggled.connect(self._on_print_guides_toggled)
+        tb.addWidget(self.print_guides_btn)
 
-        fmt_btn = QPushButton(theme_icon("configure"), "Book Format…")
-        fmt_btn.clicked.connect(self.open_format_requested.emit)
-        tb.addWidget(fmt_btn)
+        self.spread_view_btn = QPushButton(theme_icon("view-pages-facing", "view-dual"), "Spread View")
+        self.spread_view_btn.setCheckable(True)
+        self.spread_view_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.spread_view_btn.setToolTip("Preview facing pages side-by-side (shows Back | Spine | Front together when a cover is selected)")
+        self.spread_view_btn.toggled.connect(self._on_spread_view_toggled)
+        tb.addWidget(self.spread_view_btn)
 
         root.addWidget(topbar)
 
@@ -284,7 +408,7 @@ class BookView(QWidget):
         h_split = QSplitter(Qt.Orientation.Horizontal)
         v_split.addWidget(h_split)
 
-        # ---- Left Sidebar: Pages ----
+        # ---- Left Sidebar: Cover & Spine + Interior Pages ----
         pages_panel = QFrame()
         pages_panel.setObjectName("SidebarPanel")
         pages_panel.setMinimumWidth(182)
@@ -293,8 +417,44 @@ class BookView(QWidget):
         pl.setContentsMargins(8, 8, 8, 8)
         pl.setSpacing(6)
 
+        cov_hdr = QLabel("Cover & Spine")
+        cov_hdr.setObjectName("SectionTitle")
+        pl.addWidget(cov_hdr)
+
+        self.front_cover_btn = _CoverPartButton(theme_icon("book", "view-pages-facing"), "Front Cover")
+        self.front_cover_btn.setObjectName("NavTab")
+        self.front_cover_btn.setCheckable(True)
+        self.front_cover_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.front_cover_btn.setToolTip("Edit the Front Cover using the page editor (double-click in Spread View to edit)")
+        self.front_cover_btn.clicked.connect(lambda: self._select_page(PAGE_IDX_FRONT_COVER))
+        self.front_cover_btn.double_clicked.connect(lambda: self._edit_page_from_spread(PAGE_IDX_FRONT_COVER))
+        pl.addWidget(self.front_cover_btn)
+
+        self.spine_btn = _CoverPartButton(theme_icon("view-split-left-right", "object-columns"), "Spine (12 mm)")
+        self.spine_btn.setObjectName("NavTab")
+        self.spine_btn.setCheckable(True)
+        self.spine_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.spine_btn.setToolTip("Edit the Spine (exported as a separate PDF; 12 mm starting width)")
+        self.spine_btn.clicked.connect(lambda: self._select_page(PAGE_IDX_SPINE))
+        self.spine_btn.double_clicked.connect(lambda: self._edit_page_from_spread(PAGE_IDX_SPINE))
+        pl.addWidget(self.spine_btn)
+
+        self.back_cover_btn = _CoverPartButton(theme_icon("book", "view-pages-facing"), "Back Cover")
+        self.back_cover_btn.setObjectName("NavTab")
+        self.back_cover_btn.setCheckable(True)
+        self.back_cover_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.back_cover_btn.setToolTip("Edit the Back Cover using the page editor (double-click in Spread View to edit)")
+        self.back_cover_btn.clicked.connect(lambda: self._select_page(PAGE_IDX_BACK_COVER))
+        self.back_cover_btn.double_clicked.connect(lambda: self._edit_page_from_spread(PAGE_IDX_BACK_COVER))
+        pl.addWidget(self.back_cover_btn)
+
+        cov_sep = QFrame()
+        cov_sep.setFrameShape(QFrame.Shape.HLine)
+        cov_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        pl.addWidget(cov_sep)
+
         p_hdr = QHBoxLayout()
-        p_lbl = QLabel("Pages")
+        p_lbl = QLabel("Interior Pages")
         p_lbl.setObjectName("SectionTitle")
         p_hdr.addWidget(p_lbl)
         p_hdr.addStretch()
@@ -317,41 +477,43 @@ class BookView(QWidget):
         self.pages_delegate = _PageThumbDelegate(lambda: self._project, self._cache, self.pages_list)
         self.pages_list.setItemDelegate(self.pages_delegate)
         self.pages_list.selectionModel().currentRowChanged.connect(self._on_page_row_changed)
+        self.pages_list.doubleClicked.connect(self._on_page_double_clicked)
         pl.addWidget(self.pages_list, 1)
 
         p_btns1 = QHBoxLayout()
         add_pg_btn = QPushButton(theme_icon("list-add"), "Add")
         add_pg_btn.clicked.connect(self._add_page)
-        dup_pg_btn = QPushButton(theme_icon("edit-copy"), "Copy")
-        dup_pg_btn.clicked.connect(self._duplicate_page)
+        self.dup_pg_btn = QPushButton(theme_icon("edit-copy"), "Copy")
+        self.dup_pg_btn.clicked.connect(self._duplicate_page)
         p_btns1.addWidget(add_pg_btn)
-        p_btns1.addWidget(dup_pg_btn)
+        p_btns1.addWidget(self.dup_pg_btn)
         pl.addLayout(p_btns1)
 
         p_btns2 = QHBoxLayout()
         up_icon = theme_icon("go-up")
-        up_btn = QPushButton(up_icon, "" if not up_icon.isNull() else "↑")
-        up_btn.setToolTip("Move Page Up")
-        up_btn.clicked.connect(lambda: self._move_page(-1))
+        self.up_pg_btn = QPushButton(up_icon, "" if not up_icon.isNull() else "↑")
+        self.up_pg_btn.setToolTip("Move Page Up")
+        self.up_pg_btn.clicked.connect(lambda: self._move_page(-1))
         dn_icon = theme_icon("go-down")
-        dn_btn = QPushButton(dn_icon, "" if not dn_icon.isNull() else "↓")
-        dn_btn.setToolTip("Move Page Down")
-        dn_btn.clicked.connect(lambda: self._move_page(1))
-        del_btn = QPushButton(theme_icon("edit-delete"), "Delete")
-        del_btn.clicked.connect(self._delete_page)
-        p_btns2.addWidget(up_btn)
-        p_btns2.addWidget(dn_btn)
-        p_btns2.addWidget(del_btn, 1)
+        self.dn_pg_btn = QPushButton(dn_icon, "" if not dn_icon.isNull() else "↓")
+        self.dn_pg_btn.setToolTip("Move Page Down")
+        self.dn_pg_btn.clicked.connect(lambda: self._move_page(1))
+        self.del_pg_btn = QPushButton(theme_icon("edit-delete"), "Delete")
+        self.del_pg_btn.clicked.connect(self._delete_page)
+        p_btns2.addWidget(self.up_pg_btn)
+        p_btns2.addWidget(self.dn_pg_btn)
+        p_btns2.addWidget(self.del_pg_btn, 1)
         pl.addLayout(p_btns2)
 
         h_split.addWidget(pages_panel)
 
-        # ---- Center: Interactive Page Canvas ----
+        # ---- Center: Interactive Page Canvas / Facing-Page Spread Preview ----
         center_wrap = QWidget()
         cl = QVBoxLayout(center_wrap)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
 
+        self.canvas_stack = QStackedWidget()
         self.canvas = PageCanvas(self._cache)
         self.canvas.slot_selected.connect(self._on_slot_selected)
         self.canvas.text_slot_activated.connect(self._on_text_slot_activated)
@@ -361,7 +523,14 @@ class BookView(QWidget):
         self.canvas.external_files_dropped_on_slot.connect(self.external_files_dropped_on_slot.emit)
         self.canvas.drop_feedback.connect(self.drop_feedback.emit)
         self.canvas.collaborative_drop_notice.connect(self.collaborative_drop_notice.emit)
-        cl.addWidget(self.canvas, 1)
+        self.canvas_stack.addWidget(self.canvas)
+
+        self.spread_preview = SpreadPreviewWidget(self._cache)
+        self.spread_preview.page_selected.connect(self._on_spread_page_selected)
+        self.spread_preview.page_edit_requested.connect(self._edit_page_from_spread)
+        self.canvas_stack.addWidget(self.spread_preview)
+
+        cl.addWidget(self.canvas_stack, 1)
 
         hint_bar = QLabel(
             "Drag photos onto slots  •  Hover a photo to check family ages  •  "
@@ -374,18 +543,22 @@ class BookView(QWidget):
 
         h_split.addWidget(center_wrap)
 
-        # ---- Right Inspector: Templates + Selected Slot Controls ----
+        # ---- Right Inspector: Unified Page & Cover/Spine Layout & Slot Inspector ----
         right_panel = QFrame()
         right_panel.setObjectName("InspectorPanel")
-        right_panel.setMinimumWidth(282)
-        right_panel.setMaximumWidth(340)
+        right_panel.setMinimumWidth(312)
+        right_panel.setMaximumWidth(365)
         rp_outer = QVBoxLayout(right_panel)
         rp_outer.setContentsMargins(0, 0, 0, 0)
 
+        self.right_inspector_stack = QStackedWidget()
+        rp_outer.addWidget(self.right_inspector_stack)
+
         rp_scroll = QScrollArea()
         rp_scroll.setWidgetResizable(True)
+        rp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         rp_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        rp_outer.addWidget(rp_scroll)
+        self.right_inspector_stack.addWidget(rp_scroll)
 
         rp_content = QWidget()
         rp = QVBoxLayout(rp_content)
@@ -393,9 +566,44 @@ class BookView(QWidget):
         rp.setSpacing(10)
         rp_scroll.setWidget(rp_content)
 
+        tmpl_hdr_row = QHBoxLayout()
+        tmpl_hdr_row.setContentsMargins(0, 0, 0, 0)
+        tmpl_hdr_row.setSpacing(6)
         tmpl_hdr = QLabel("Photo Layouts")
         tmpl_hdr.setObjectName("SectionTitle")
-        rp.addWidget(tmpl_hdr)
+        tmpl_hdr_row.addWidget(tmpl_hdr)
+        tmpl_hdr_row.addStretch()
+        self.no_padding_chk = QCheckBox("No Padding")
+        self.no_padding_chk.setToolTip(
+            "Remove all margins and photo gutters so images fill the full page and extend into the print bleed. "
+            "Captions appear in a toggleable dark/light box in the lower-left corner of each photo."
+        )
+        self.no_padding_chk.toggled.connect(self._on_no_padding_toggled)
+        tmpl_hdr_row.addWidget(self.no_padding_chk)
+        rp.addLayout(tmpl_hdr_row)
+
+        # Page-level Dark / Light overlay box toggle (visible when No Padding / Full Bleed is active)
+        self.overlay_style_widget = QWidget()
+        os_row = QHBoxLayout(self.overlay_style_widget)
+        os_row.setContentsMargins(0, 0, 0, 0)
+        os_row.setSpacing(6)
+        os_lbl = QLabel("Overlay Box:")
+        os_lbl.setObjectName("MutedLabel")
+        os_row.addWidget(os_lbl)
+        self.overlay_dark_btn = QPushButton("Dark")
+        self.overlay_dark_btn.setCheckable(True)
+        self.overlay_dark_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.overlay_dark_btn.setToolTip("White text on a dark rectangular box (default for captions & optional page number)")
+        self.overlay_dark_btn.clicked.connect(lambda: self._set_page_overlay_box_style("dark"))
+        self.overlay_light_btn = QPushButton("Light")
+        self.overlay_light_btn.setCheckable(True)
+        self.overlay_light_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.overlay_light_btn.setToolTip("Dark text on a white rectangular box (for captions & optional page number)")
+        self.overlay_light_btn.clicked.connect(lambda: self._set_page_overlay_box_style("light"))
+        os_row.addWidget(self.overlay_dark_btn, 1)
+        os_row.addWidget(self.overlay_light_btn, 1)
+        self.overlay_style_widget.setVisible(False)
+        rp.addWidget(self.overlay_style_widget)
 
         self.template_buttons: dict[str, QToolButton] = {}
         photo_tmpls = [t for t in PAGE_TEMPLATES if t.category == "Photos"]
@@ -461,14 +669,32 @@ class BookView(QWidget):
         self.slot_info_lbl.setWordWrap(True)
         pi.addWidget(self.slot_info_lbl)
 
-        self.slot_caption_chk = QCheckBox("Show caption for this photo")
-        self.slot_caption_chk.toggled.connect(self._on_slot_caption_toggled)
-        pi.addWidget(self.slot_caption_chk)
+        self.slot_dpi_lbl = QLabel("")
+        self.slot_dpi_lbl.setWordWrap(True)
+        self.slot_dpi_lbl.setVisible(False)
+        pi.addWidget(self.slot_dpi_lbl)
 
-        self.slot_caption_edit = QPlainTextEdit()
+        cap_top_row = QHBoxLayout()
+        self.slot_caption_chk = QCheckBox("Show caption")
+        self.slot_caption_chk.setToolTip("Show caption under this photo (or in lower-left overlay box when No Padding is on)")
+        self.slot_caption_chk.toggled.connect(self._on_slot_caption_toggled)
+        cap_top_row.addWidget(self.slot_caption_chk)
+        cap_top_row.addStretch()
+        self.slot_box_style_btn = QPushButton("Dark Box")
+        self.slot_box_style_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.slot_box_style_btn.setToolTip("Toggle this photo's overlay caption box between Dark (white text) and Light (dark text)")
+        self.slot_box_style_btn.clicked.connect(self._toggle_slot_caption_box_style)
+        self.slot_box_style_btn.setVisible(False)
+        cap_top_row.addWidget(self.slot_box_style_btn)
+
+        self.slot_caption_edit = RichTextEdit()
         self.slot_caption_edit.setPlaceholderText("Photo description text…")
-        self.slot_caption_edit.setFixedHeight(64)
+        self.slot_caption_edit.setFixedHeight(68)
         self.slot_caption_edit.textChanged.connect(self._on_slot_caption_text_changed)
+
+        self.slot_caption_toolbar = RichTextToolbar(self.slot_caption_edit)
+        cap_top_row.addWidget(self.slot_caption_toolbar)
+        pi.addLayout(cap_top_row)
         pi.addWidget(self.slot_caption_edit)
 
         # Date & Ages checkboxes mirrored in inspector (in addition to on-photo hover popup)
@@ -547,11 +773,18 @@ class BookView(QWidget):
         self.text_heading_edit.textEdited.connect(self._on_text_heading_edited)
         ti.addWidget(self.text_heading_edit)
 
-        ti.addWidget(QLabel("Story Text:"))
-        self.text_body_edit = QPlainTextEdit()
+        story_hdr_row = QHBoxLayout()
+        story_hdr_row.addWidget(QLabel("Story Text:"))
+        story_hdr_row.addStretch()
+
+        self.text_body_edit = RichTextEdit()
         self.text_body_edit.setPlaceholderText("Tell the story behind these photos…")
         self.text_body_edit.setMinimumHeight(150)
         self.text_body_edit.textChanged.connect(self._on_text_body_changed)
+
+        self.text_body_toolbar = RichTextToolbar(self.text_body_edit)
+        story_hdr_row.addWidget(self.text_body_toolbar)
+        ti.addLayout(story_hdr_row)
         ti.addWidget(self.text_body_edit)
 
         align_row = QHBoxLayout()
@@ -586,6 +819,7 @@ class BookView(QWidget):
         self.slot_inspector_stack.addWidget(text_insp)
 
         rp.addStretch()
+
         h_split.addWidget(right_panel)
 
         h_split.setStretchFactor(0, 0)
@@ -629,6 +863,15 @@ class BookView(QWidget):
 
     def refresh_theme_icons(self) -> None:
         pal = self.palette()
+        key = (
+            pal.color(QPalette.ColorRole.Window).name(),
+            pal.color(QPalette.ColorRole.Base).name(),
+            pal.color(QPalette.ColorRole.WindowText).name(),
+            pal.color(QPalette.ColorRole.Highlight).name(),
+        )
+        if key == self._last_icon_palette_key:
+            return
+        self._last_icon_palette_key = key
         for tmpl in PAGE_TEMPLATES:
             btn = self.template_buttons.get(tmpl.id)
             if btn is not None:
@@ -638,14 +881,172 @@ class BookView(QWidget):
         super().changeEvent(event)
         if event.type() in (event.Type.PaletteChange, event.Type.ApplicationPaletteChange):
             self.refresh_theme_icons()
+            self._sync_bg_palette_bar()
+
+    def select_cover_mode(self, part_idx: int = PAGE_IDX_FRONT_COVER) -> None:
+        """Select Front Cover (-1), Spine (-2), or Back Cover (-3) in the unified page editor."""
+        if part_idx not in (PAGE_IDX_FRONT_COVER, PAGE_IDX_SPINE, PAGE_IDX_BACK_COVER):
+            part_idx = PAGE_IDX_FRONT_COVER
+        self._select_page(part_idx)
+
+    def _on_spine_width_changed(self, value: float) -> None:
+        if self._updating_controls or self._project is None:
+            return
+        self._project.cover.spine_width_mm = float(value)
+        self._update_spine_labels()
+        self.canvas.update()
+        self.spread_preview.update()
+        self.project_changed.emit()
+
+    def _estimate_spine_width(self) -> None:
+        if self._project is None:
+            return
+        est = BookCoverSpec.estimate_spine_mm(len(self._project.pages), self._project.cover.binding_type)
+        self.spine_width_spin.setValue(est)
+
+    def _update_spine_labels(self) -> None:
+        if self._project is None:
+            return
+        w_mm = self._project.cover.spine_width_mm
+        self.spine_btn.setText(f"Spine ({w_mm:g} mm)")
+        if self._current_page_idx == PAGE_IDX_SPINE:
+            _, h_mm = self._project.page_dimensions_mm(PAGE_IDX_SPINE)
+            self.size_badge.setText(f"Spine: {w_mm:g} × {h_mm:g} mm")
+        else:
+            self.size_badge.setText(self._project.book_format.dimensions_label())
+
+    def _apply_page_bg_color(self, hex_color: str) -> None:
+        page = self._current_page()
+        if self._project is None or page is None:
+            return
+        cleaned = hex_color.strip().upper()
+        default_bg = self._project.book_format.background_color.strip().upper()
+        page.background_override = None if cleaned == default_bg else cleaned
+        self._sync_page_controls()
+        self.canvas.update()
+        self.spread_preview.update()
+        self.pages_list.viewport().update()
+        self.project_changed.emit()
+
+    def _apply_palette_swatch(self, swatch_idx: int) -> None:
+        if self._project is None:
+            return
+        colors = normalize_palette_colors(self._project.book_format.palette_colors)
+        if 0 <= swatch_idx < len(colors):
+            self._apply_page_bg_color(colors[swatch_idx])
+
+    def _open_palette_picker(self) -> None:
+        if self._project is None:
+            return
+        fmt = self._project.book_format
+        dlg = PalettePickerDialog(fmt.palette_name, fmt.palette_colors, self)
+        if dlg.exec() != PalettePickerDialog.DialogCode.Accepted:
+            return
+        if dlg.one_off_page_color:
+            self._apply_page_bg_color(dlg.one_off_page_color)
+            return
+        name, colors = dlg.result_palette()
+        fmt.palette_name = name
+        fmt.palette_colors = normalize_palette_colors(colors)
+        self._sync_page_controls()
+        self.project_changed.emit()
+
+    def _cycle_text_color_mode(self) -> None:
+        page = self._current_page()
+        if page is None:
+            return
+        order = ("auto", "dark", "light")
+        cur = page.text_color_mode if page.text_color_mode in order else "auto"
+        page.text_color_mode = order[(order.index(cur) + 1) % len(order)]
+        self._sync_page_controls()
+        self.canvas.update()
+        self.spread_preview.update()
+        self.pages_list.viewport().update()
+        self.project_changed.emit()
+
+    def _sync_bg_palette_bar(self) -> None:
+        page = self._current_page()
+        if self._project is None or page is None:
+            return
+        fmt = self._project.book_format
+        colors = normalize_palette_colors(fmt.palette_colors)
+        active_bg = (page.background_override or fmt.background_color).strip().upper()
+        accent_hex = self.palette().color(QPalette.ColorRole.Highlight).name()
+
+        self.bg_white_btn.setStyleSheet(
+            make_swatch_button_stylesheet("#FFFFFF", active=(active_bg == "#FFFFFF"), accent_hex=accent_hex)
+        )
+        self.bg_black_btn.setStyleSheet(
+            make_swatch_button_stylesheet("#000000", active=(active_bg == "#000000"), accent_hex=accent_hex)
+        )
+        for i, btn in enumerate(self.palette_swatch_btns):
+            hex_c = colors[i]
+            btn.setToolTip(f"{fmt.palette_name} — Color {i + 1} ({hex_c})")
+            btn.setStyleSheet(
+                make_swatch_button_stylesheet(hex_c, active=(active_bg == hex_c), accent_hex=accent_hex)
+            )
+        self.palette_picker_btn.setToolTip(
+            f"Choose a 5-color book palette (Current: {fmt.palette_name}) or pick a custom color"
+        )
+
+        mode = page.text_color_mode if page.text_color_mode in ("auto", "dark", "light") else "auto"
+        ink_is_light = PageRenderer.effective_ink_is_light(fmt, page)
+        resolved_lbl = "Light" if ink_is_light else "Dark"
+        if mode == "auto":
+            self.text_contrast_btn.setText("Text: Auto")
+            self.text_contrast_btn.setToolTip(
+                f"Font color: Auto (using {resolved_lbl} text on {active_bg}) — click to override (Auto / Dark / Light)"
+            )
+        elif mode == "dark":
+            self.text_contrast_btn.setText("Text: Dark")
+            self.text_contrast_btn.setToolTip("Font color: Forced Dark text on this page — click to switch to Light")
+        else:
+            self.text_contrast_btn.setText("Text: Light")
+            self.text_contrast_btn.setToolTip("Font color: Forced Light text on this page — click to return to Auto")
+
+    def _update_page_count_badge(self) -> None:
+        if self._project is None:
+            self.page_count_lbl.setText("0")
+            self.page_count_lbl.setToolTip("")
+            return
+        n = len(self._project.pages)
+        rem = (4 - (n % 4)) % 4 if n > 0 else 0
+        if rem == 0 and n > 0:
+            self.page_count_lbl.setText(f"{n}")
+            self.page_count_lbl.setToolTip(f"{n} pages (multiple of 4 — ready for book printing)")
+        else:
+            self.page_count_lbl.setText(f"{n}")
+            self.page_count_lbl.setToolTip(
+                f"{n} pages — bound books print in multiples of 4 (add {rem} more page(s) to avoid blank padding)"
+            )
+
+    def _on_print_guides_toggled(self, checked: bool) -> None:
+        self.canvas.set_show_print_guides(checked)
+        self.spread_preview.set_show_print_guides(checked)
+
+    def _on_spread_view_toggled(self, checked: bool) -> None:
+        if checked:
+            self.canvas_stack.setCurrentIndex(1)
+            self.spread_preview.set_page(self._project, self._current_page_idx)
+        else:
+            self.canvas_stack.setCurrentIndex(0)
+            self.canvas.update()
+
+    def _on_spread_page_selected(self, page_idx: int) -> None:
+        self._select_page(page_idx)
+
+    def _edit_page_from_spread(self, page_idx: int) -> None:
+        self._select_page(page_idx)
+        self.spread_view_btn.setChecked(False)
+        self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def set_project(self, project: AlbumProject) -> None:
         self._project = project
         self._current_page_idx = 0
         self.pages_model.set_project(project)
         self.photo_tray.set_project(project)
-        self.size_badge.setText(project.book_format.dimensions_label())
-        self.page_count_lbl.setText(str(len(project.pages)))
+        self._update_spine_labels()
+        self._update_page_count_badge()
         self._select_page(0)
 
     def refresh_from_project(self) -> None:
@@ -655,34 +1056,88 @@ class BookView(QWidget):
             self._current_page_idx = max(0, len(self._project.pages) - 1)
         self.pages_model.refresh()
         self.photo_tray.refresh()
-        self.size_badge.setText(self._project.book_format.dimensions_label())
-        self.page_count_lbl.setText(str(len(self._project.pages)))
+        self._update_spine_labels()
+        self._update_page_count_badge()
         self._select_page(self._current_page_idx)
 
     def _current_page(self) -> BookPage | None:
-        if self._project is None or not (0 <= self._current_page_idx < len(self._project.pages)):
+        if self._project is None:
             return None
-        return self._project.pages[self._current_page_idx]
+        return self._project.get_page_by_index(self._current_page_idx)
 
     def _select_page(self, idx: int) -> None:
         if self._project is None or not self._project.pages:
             return
-        idx = max(0, min(len(self._project.pages) - 1, idx))
+        is_cover = self._project.is_cover_page_index(idx)
+        if not is_cover:
+            idx = max(0, min(len(self._project.pages) - 1, idx))
         self._current_page_idx = idx
-        model_idx = self.pages_model.index(idx, 0)
-        self.pages_list.setCurrentIndex(model_idx)
-        self.pages_list.scrollTo(model_idx)
+
+        self.front_cover_btn.setChecked(idx == PAGE_IDX_FRONT_COVER)
+        self.spine_btn.setChecked(idx == PAGE_IDX_SPINE)
+        self.back_cover_btn.setChecked(idx == PAGE_IDX_BACK_COVER)
+
+        if is_cover:
+            self.pages_list.clearSelection()
+        else:
+            model_idx = self.pages_model.index(idx, 0)
+            self.pages_list.setCurrentIndex(model_idx)
+            self.pages_list.scrollTo(model_idx)
+
+        self.dup_pg_btn.setEnabled(not is_cover)
+        self.up_pg_btn.setEnabled(not is_cover)
+        self.dn_pg_btn.setEnabled(not is_cover)
+        self.del_pg_btn.setEnabled(not is_cover)
+
+        self.canvas_stack.setCurrentIndex(1 if self.spread_view_btn.isChecked() else 0)
         self.canvas.set_page(self._project, idx)
+        self.spread_preview.set_page(self._project, idx)
+        self._update_spine_labels()
         self._sync_page_controls()
         self._update_slot_inspector()
 
     def navigate_pages(self, delta: int) -> None:
-        """Move to previous (delta < 0) or next (delta > 0) page in the book."""
+        """Move to previous (delta < 0) or next (delta > 0) page (or spread including Outer Cover Spread)."""
         if self._project is None or not self._project.pages:
             return
-        target = max(0, min(len(self._project.pages) - 1, self._current_page_idx + delta))
+        total = len(self._project.pages)
+        is_cover = self._project.is_cover_page_index(self._current_page_idx)
+
+        if self.spread_view_btn.isChecked():
+            if is_cover:
+                if delta > 0:
+                    self._select_page(0)
+                return
+            left_idx, right_idx = self.spread_preview.spread_indices_for(self._current_page_idx, total)
+            if delta > 0:
+                anchor = right_idx if right_idx is not None else (left_idx if left_idx is not None else 0)
+                target = min(total - 1, anchor + 1)
+                if target != self._current_page_idx:
+                    self._select_page(target)
+            else:
+                if left_idx is None:
+                    # Step from Page 1 (Endpaper | Page 1) back to Outer Cover Spread (Back | Spine | Front)
+                    self._select_page(PAGE_IDX_FRONT_COVER)
+                else:
+                    self._select_page(max(0, left_idx - 1))
+            return
+
+        if is_cover:
+            order = [PAGE_IDX_FRONT_COVER, PAGE_IDX_SPINE, PAGE_IDX_BACK_COVER]
+            pos = order.index(self._current_page_idx)
+            nxt = pos + (1 if delta > 0 else -1)
+            if nxt >= len(order):
+                self._select_page(0)
+            elif nxt >= 0:
+                self._select_page(order[nxt])
+            return
+
+        target = max(0, min(total - 1, self._current_page_idx + delta))
         if target != self._current_page_idx:
             self._select_page(target)
+
+    def rotate_active_photo(self, delta_deg: int = 90) -> bool:
+        return self.canvas.rotate_active_photo(delta_deg)
 
     def focus_caption_editor(self) -> bool:
         """Give keyboard focus to the active photo slot's caption box (or Story text box) (hotkey: C)."""
@@ -729,19 +1184,100 @@ class BookView(QWidget):
 
     def _sync_page_controls(self) -> None:
         page = self._current_page()
-        if page is None:
+        if page is None or self._project is None:
             return
+        is_cover = self._project.is_cover_page_index(self._current_page_idx)
+        is_spine = self._current_page_idx == PAGE_IDX_SPINE
         self._updating_controls = True
-        self.show_title_chk.setChecked(page.show_title)
+        self.show_title_chk.setEnabled(not is_spine)
+        self.show_title_chk.setChecked(page.show_title and not is_spine)
         self.page_title_edit.setText(page.title)
-        self.page_title_edit.setEnabled(page.show_title)
+        self.page_title_edit.setEnabled(page.show_title and not is_spine)
+        self.show_page_num_chk.setEnabled(not is_cover)
+        self.show_page_num_chk.setChecked(page.show_page_number and not is_cover)
+        self._sync_bg_palette_bar()
+        self.spine_width_widget.setVisible(is_spine)
+        self.spine_width_spin.setValue(self._project.cover.spine_width_mm)
+        tmpl = get_template(page.template_id)
+        is_no_pad = bool(page.no_padding or tmpl.full_bleed)
+        self.no_padding_chk.setChecked(page.no_padding)
+        self.overlay_style_widget.setVisible(is_no_pad)
+        self.overlay_dark_btn.setChecked(page.overlay_box_style != "light")
+        self.overlay_light_btn.setChecked(page.overlay_box_style == "light")
         for tid, btn in self.template_buttons.items():
             btn.setChecked(tid == page.template_id)
         self._updating_controls = False
 
+    def _on_no_padding_toggled(self, checked: bool) -> None:
+        page = self._current_page()
+        if self._updating_controls or self._project is None or page is None:
+            return
+        page.no_padding = checked
+        is_cover = self._project.is_cover_page_index(self._current_page_idx)
+        tmpl = get_template(page.template_id)
+        if checked:
+            # Hide page numbers by default on full-bleed no-padding pages (user can still re-enable Page #)
+            page.show_page_number = False
+        elif not is_cover:
+            page.show_page_number = not tmpl.hide_page_number_by_default
+        self._sync_page_controls()
+        self._update_slot_inspector()
+        self.canvas.update()
+        self.spread_preview.update()
+        self.pages_list.viewport().update()
+        self.project_changed.emit()
+
+    def _set_page_overlay_box_style(self, style: str) -> None:
+        page = self._current_page()
+        if self._updating_controls or page is None:
+            return
+        normalized = "light" if style == "light" else "dark"
+        page.overlay_box_style = normalized
+        # Clear individual slot overrides so the page-level Dark/Light switch updates the whole page cleanly
+        for slot in page.slots:
+            slot.caption_box_style = None
+        self._sync_page_controls()
+        self._update_slot_inspector()
+        self.canvas.update()
+        self.spread_preview.update()
+        self.pages_list.viewport().update()
+        self.project_changed.emit()
+
+    def _toggle_slot_caption_box_style(self) -> None:
+        page = self._current_page()
+        idx = self.canvas.selected_slot_index()
+        if page is None or not (0 <= idx < len(page.slots)):
+            return
+        slot = page.slots[idx]
+        cur = page.effective_caption_box_style(slot)
+        slot.caption_box_style = "light" if cur == "dark" else "dark"
+        self._update_slot_inspector()
+        self.canvas.update()
+        self.spread_preview.update()
+        self.pages_list.viewport().update()
+        self.project_changed.emit()
+
     def _on_page_row_changed(self, current: QModelIndex, _prev: QModelIndex) -> None:
         if current.isValid() and current.row() != self._current_page_idx:
             self._select_page(current.row())
+
+    def _on_page_num_toggled(self, checked: bool) -> None:
+        page = self._current_page()
+        if self._updating_controls or page is None:
+            return
+        page.show_page_number = checked
+        self.canvas.update()
+        self.spread_preview.update()
+        self.pages_list.viewport().update()
+        self.project_changed.emit()
+
+    def _on_page_double_clicked(self, index: QModelIndex) -> None:
+        if not index.isValid():
+            return
+        self._select_page(index.row())
+        if self.spread_view_btn.isChecked():
+            self.spread_view_btn.setChecked(False)
+            self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_title_toggled(self, checked: bool) -> None:
         page = self._current_page()
@@ -750,6 +1286,7 @@ class BookView(QWidget):
         page.show_title = checked
         self.page_title_edit.setEnabled(checked)
         self.canvas.update()
+        self.spread_preview.update()
         self.pages_list.viewport().update()
         self.project_changed.emit()
 
@@ -759,19 +1296,25 @@ class BookView(QWidget):
             return
         page.title = text
         self.canvas.update()
+        self.spread_preview.update()
         self.pages_list.viewport().update()
         self.project_changed.emit()
 
     def _apply_template(self, template_id: str) -> None:
         page = self._current_page()
-        if self._updating_controls or page is None:
+        if self._updating_controls or page is None or self._project is None:
             return
         if page.template_id == template_id:
             self._sync_page_controls()
             return
         page.set_template(template_id)
+        if self._project.is_cover_page_index(self._current_page_idx):
+            page.show_page_number = False
+        if self._current_page_idx == PAGE_IDX_SPINE:
+            page.show_title = False
         self._sync_page_controls()
         self.canvas.set_page(self._project, self._current_page_idx)
+        self.spread_preview.set_page(self._project, self._current_page_idx)
         self.pages_list.viewport().update()
         self.photo_tray.refresh()
         self.project_changed.emit()
@@ -779,23 +1322,26 @@ class BookView(QWidget):
     def _add_page(self) -> None:
         if self._project is None:
             return
-        cur = self._current_page()
+        is_cover = self._project.is_cover_page_index(self._current_page_idx)
+        cur = None if is_cover else self._current_page()
         default_tmpl = cur.template_id if cur is not None else "grid_2x2"
-        new_idx = self._current_page_idx + 1
+        new_idx = len(self._project.pages) if is_cover else (self._current_page_idx + 1)
         self._project.add_page(template_id=default_tmpl, title="", index=new_idx)
         self.pages_model.refresh()
-        self.page_count_lbl.setText(str(len(self._project.pages)))
+        self._update_page_count_badge()
         self._select_page(new_idx)
         self.project_changed.emit()
 
     def _duplicate_page(self) -> None:
+        if self._project is None or self._project.is_cover_page_index(self._current_page_idx):
+            return
         page = self._current_page()
-        if self._project is None or page is None:
+        if page is None:
             return
         new_idx = self._current_page_idx + 1
         self._project.pages.insert(new_idx, page.clone())
         self.pages_model.refresh()
-        self.page_count_lbl.setText(str(len(self._project.pages)))
+        self._update_page_count_badge()
         self.photo_tray.refresh()
         self._select_page(new_idx)
         self.project_changed.emit()
@@ -805,7 +1351,7 @@ class BookView(QWidget):
         self.project_changed.emit()
 
     def _move_page(self, delta: int) -> None:
-        if self._project is None:
+        if self._project is None or self._project.is_cover_page_index(self._current_page_idx):
             return
         old = self._current_page_idx
         new = old + delta
@@ -818,18 +1364,18 @@ class BookView(QWidget):
         self.project_changed.emit()
 
     def _delete_page(self) -> None:
-        if self._project is None or len(self._project.pages) <= 1:
+        if self._project is None or self._project.is_cover_page_index(self._current_page_idx) or len(self._project.pages) <= 1:
             return
         self._project.pages.pop(self._current_page_idx)
         new_idx = min(self._current_page_idx, len(self._project.pages) - 1)
         self.pages_model.refresh()
-        self.page_count_lbl.setText(str(len(self._project.pages)))
+        self._update_page_count_badge()
         self.photo_tray.refresh()
         self._select_page(new_idx)
         self.project_changed.emit()
 
     def _quick_place_photo(self, photo_rel_path: str) -> None:
-        """Double-clicking a photo in the tray places it into the next empty photo slot."""
+        """Double-clicking a photo in the tray places it into the next empty photo slot on the active page/cover."""
         page = self._current_page()
         if page is None:
             return
@@ -866,6 +1412,7 @@ class BookView(QWidget):
         self._updating_controls = False
 
     def _on_canvas_modified(self) -> None:
+        self.spread_preview.update()
         self.pages_list.viewport().update()
         self.photo_tray.refresh()
         self._update_slot_inspector()
@@ -890,13 +1437,14 @@ class BookView(QWidget):
         )
 
         if is_text_slot:
-            self.slot_hdr.setText("Story / Title Text")
+            self.slot_hdr.setText(
+                "Spine Text (Vertical)" if self._current_page_idx == PAGE_IDX_SPINE else "Story / Title Text"
+            )
             self.slot_inspector_stack.setCurrentIndex(1)
             slot = page.slots[slot_idx]
             if self.text_heading_edit.text() != slot.text_heading:
                 self.text_heading_edit.setText(slot.text_heading)
-            if self.text_body_edit.toPlainText() != slot.text_body:
-                self.text_body_edit.setPlainText(slot.text_body)
+            self.text_body_edit.set_rich_text(slot.text_body)
             a_idx = self.text_align_combo.findText(slot.text_align)
             self.text_align_combo.setCurrentIndex(max(0, a_idx))
             effective_valign = slot.text_valign or tmpl.slots[slot_idx].valign
@@ -919,6 +1467,9 @@ class BookView(QWidget):
 
         self.slot_caption_chk.setEnabled(has_photo)
         self.slot_caption_edit.setEnabled(has_photo)
+        is_no_pad_page = page is not None and tmpl is not None and (page.no_padding or tmpl.full_bleed)
+        self.slot_box_style_btn.setVisible(is_no_pad_page)
+        self.slot_box_style_btn.setEnabled(has_photo)
         self.rot_ccw_btn.setEnabled(has_photo)
         self.rot_cw_btn.setEnabled(has_photo)
         self.crop_toggle_btn.setEnabled(has_photo)
@@ -940,8 +1491,9 @@ class BookView(QWidget):
                 if slot_idx >= 0
                 else "Click any photo or text block on the page to edit it."
             )
+            self.slot_dpi_lbl.setVisible(False)
             self.slot_caption_chk.setChecked(False)
-            self.slot_caption_edit.setPlainText("")
+            self.slot_caption_edit.set_rich_text("")
             self.crop_toggle_btn.setChecked(False)
             self.zoom_slider.setValue(100)
             self.zoom_val_lbl.setText("100%")
@@ -955,10 +1507,13 @@ class BookView(QWidget):
             date_str = format_display_date(photo.effective_date) if photo else ""
             missing_note = "\n⚠ Source file missing on disk" if self._project.is_photo_missing(slot.photo_rel_path or "") else ""
             self.slot_info_lbl.setText(f"Slot {slot_idx + 1}: {name}\n{date_str}{missing_note}")
+            self._update_slot_dpi_badge(slot_idx)
             self.slot_caption_chk.setChecked(slot.show_caption)
+            if is_no_pad_page:
+                eff_box = page.effective_caption_box_style(slot)
+                self.slot_box_style_btn.setText("Light Box" if eff_box == "light" else "Dark Box")
             cap_text = slot.caption_override if slot.caption_override is not None else (photo.caption if photo else "")
-            if self.slot_caption_edit.toPlainText() != cap_text:
-                self.slot_caption_edit.setPlainText(cap_text)
+            self.slot_caption_edit.set_rich_text(cap_text)
             self.crop_toggle_btn.setChecked(self.canvas.crop_slot_index() == slot_idx)
             pct = int(round(slot.zoom * 100))
             self.zoom_slider.setValue(max(100, min(400, pct)))
@@ -1012,6 +1567,7 @@ class BookView(QWidget):
             return
         page.slots[slot_idx].show_date = checked
         self.canvas.update()
+        self.spread_preview.update()
         self.pages_list.viewport().update()
         self.project_changed.emit()
 
@@ -1026,6 +1582,7 @@ class BookView(QWidget):
         else:
             slot.shown_people_ids = [pid for pid in slot.shown_people_ids if pid != person_id]
         self.canvas.update()
+        self.spread_preview.update()
         self.pages_list.viewport().update()
         self.project_changed.emit()
 
@@ -1036,6 +1593,7 @@ class BookView(QWidget):
             return
         page.slots[idx].text_heading = text
         self.canvas.update()
+        self.spread_preview.update()
         self.pages_list.viewport().update()
         self.project_changed.emit()
 
@@ -1044,10 +1602,11 @@ class BookView(QWidget):
         page = self._current_page()
         if self._updating_controls or page is None or idx < 0:
             return
-        new_text = self.text_body_edit.toPlainText()
+        new_text = self.text_body_edit.to_rich_text()
         if page.slots[idx].text_body != new_text:
             page.slots[idx].text_body = new_text
             self.canvas.update()
+            self.spread_preview.update()
             self.pages_list.viewport().update()
             self.project_changed.emit()
 
@@ -1110,7 +1669,7 @@ class BookView(QWidget):
             return
         slot = page.slots[idx]
         photo = self._project.photo_by_path(slot.photo_rel_path)
-        text = self.slot_caption_edit.toPlainText()
+        text = self.slot_caption_edit.to_rich_text()
         if photo is not None:
             # Update the photo's canonical caption directly when no custom override is active
             if slot.caption_override is None:
@@ -1145,6 +1704,26 @@ class BookView(QWidget):
         self._update_slot_inspector()
         self.project_changed.emit()
 
+    def _update_slot_dpi_badge(self, slot_idx: int) -> None:
+        if self._project is None:
+            self.slot_dpi_lbl.setVisible(False)
+            return
+        eff_dpi = compute_slot_effective_dpi(self._project, self._current_page_idx, slot_idx)
+        if eff_dpi is None:
+            self.slot_dpi_lbl.setVisible(False)
+            return
+        rounded = int(round(eff_dpi))
+        self.slot_dpi_lbl.setVisible(True)
+        if eff_dpi >= 300.0:
+            self.slot_dpi_lbl.setStyleSheet("color: #2E9E5B; font-size: 11px; font-weight: 600;")
+            self.slot_dpi_lbl.setText(f"Print resolution: {rounded} DPI ✓ (300+ DPI)")
+        elif eff_dpi >= 200.0:
+            self.slot_dpi_lbl.setStyleSheet("color: #D9822B; font-size: 11px; font-weight: 600;")
+            self.slot_dpi_lbl.setText(f"⚠ Print resolution: {rounded} DPI (300 DPI recommended)")
+        else:
+            self.slot_dpi_lbl.setStyleSheet("color: #D9534F; font-size: 11px; font-weight: 700;")
+            self.slot_dpi_lbl.setText(f"⚠ Low print resolution: {rounded} DPI (may print blurry)")
+
     def _on_zoom_slider_changed(self, value: int) -> None:
         page = self._current_page()
         idx = self.canvas.selected_slot_index()
@@ -1153,6 +1732,7 @@ class BookView(QWidget):
             return
         page.slots[idx].zoom = value / 100.0
         page.slots[idx].clamp()
+        self._update_slot_dpi_badge(idx)
         self.canvas.update()
         self.pages_list.viewport().update()
 
@@ -1183,4 +1763,5 @@ class BookView(QWidget):
         self.remove_photo_from_slot(self.canvas.selected_slot_index())
 
     def _on_image_loaded(self, _path: str, _dim: int) -> None:
-        self.pages_list.viewport().update()
+        if self.isVisible():
+            self.pages_list.viewport().update()

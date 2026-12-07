@@ -15,12 +15,19 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from .book_format import BookFormat
+from .rich_text import rich_text_to_plain
 from .templates import get_template
 
 ALBUM_SCHEMA_VERSION = 1
 DEFAULT_PROJECT_FILENAME = "PhotoBook.json"
 STORAGE_MODE_RELATIVE = "relative"
 STORAGE_MODE_ABSOLUTE = "absolute"
+
+# Special page indices for Front Cover, Spine, and Back Cover (interior pages are 0..N-1)
+PAGE_IDX_FRONT_COVER = -1
+PAGE_IDX_SPINE = -2
+PAGE_IDX_BACK_COVER = -3
+COVER_PAGE_INDICES = (PAGE_IDX_FRONT_COVER, PAGE_IDX_SPINE, PAGE_IDX_BACK_COVER)
 
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -368,6 +375,8 @@ class SlotPlacement:
     pan_y: float = 0.0  # normalized [-1.0, 1.0] across available vertical slack
     show_date: bool = False
     shown_people_ids: list[str] = field(default_factory=list)
+    # Overlay caption box theme on No-Padding pages: None = inherit page default, or "dark" / "light"
+    caption_box_style: str | None = None
     # Story / title text fields (used when template SlotSpec.kind == "text")
     text_heading: str = ""
     text_body: str = ""
@@ -397,6 +406,7 @@ class SlotPlacement:
             pan_y=self.pan_y,
             show_date=self.show_date,
             shown_people_ids=list(self.shown_people_ids),
+            caption_box_style=self.caption_box_style,
             text_heading=self.text_heading,
             text_body=self.text_body,
             text_align=self.text_align,
@@ -419,6 +429,8 @@ class SlotPlacement:
             d["show_date"] = True
         if self.shown_people_ids:
             d["shown_people_ids"] = list(self.shown_people_ids)
+        if self.caption_box_style in ("dark", "light"):
+            d["caption_box_style"] = self.caption_box_style
         if self.text_heading:
             d["text_heading"] = self.text_heading
         if self.text_body:
@@ -435,6 +447,7 @@ class SlotPlacement:
     def from_dict(cls, data: dict[str, Any]) -> SlotPlacement:
         p = data.get("photo_rel_path")
         raw_size = data.get("text_font_size_pt")
+        raw_box = data.get("caption_box_style")
         slot = cls(
             photo_rel_path=str(p).replace("\\", "/") if p else None,
             show_caption=bool(data.get("show_caption", True)),
@@ -444,6 +457,7 @@ class SlotPlacement:
             pan_y=float(data.get("pan_y", 0.0)),
             show_date=bool(data.get("show_date", False)),
             shown_people_ids=[str(pid) for pid in data.get("shown_people_ids", []) if str(pid).strip()],
+            caption_box_style=str(raw_box) if raw_box in ("dark", "light") else None,
             text_heading=str(data.get("text_heading", "")),
             text_body=str(data.get("text_body", "")),
             text_align=str(data.get("text_align", "center")),
@@ -462,8 +476,17 @@ class BookPage:
     template_id: str = "grid_2x2"
     title: str = ""
     show_title: bool = True
+    show_page_number: bool = True
+    no_padding: bool = False
+    overlay_box_style: str = "dark"  # "dark" (white text on dark box) or "light" (dark text on white box)
+    text_color_mode: str = "auto"  # "auto" (WCAG contrast from BG), "dark", or "light"
     slots: list[SlotPlacement] = field(default_factory=list)
     background_override: str | None = None
+
+    def effective_caption_box_style(self, slot: SlotPlacement | None = None) -> str:
+        if slot is not None and slot.caption_box_style in ("dark", "light"):
+            return slot.caption_box_style
+        return "light" if self.overlay_box_style == "light" else "dark"
 
     def ensure_slot_count(self) -> None:
         tmpl = get_template(self.template_id)
@@ -476,6 +499,7 @@ class BookPage:
     def set_template(self, new_template_id: str) -> None:
         """Switch layout template while preserving existing photos in photo slots and story text in text slots."""
         old_tmpl = get_template(self.template_id)
+        legacy_full_bleed = new_template_id == "full_bleed"
         new_tmpl = get_template(new_template_id)
         self.ensure_slot_count()
 
@@ -484,13 +508,19 @@ class BookPage:
         for idx, spec in enumerate(old_tmpl.slots):
             slot = self.slots[idx]
             if spec.kind == "text":
-                if slot.text_heading.strip() or slot.text_body.strip():
+                if slot.text_heading.strip() or rich_text_to_plain(slot.text_body).strip():
                     old_text_slots.append(slot.clone())
             else:
                 if slot.photo_rel_path:
                     old_photo_slots.append(slot.clone())
 
         self.template_id = new_tmpl.id
+        if legacy_full_bleed:
+            self.no_padding = True
+            self.show_title = False
+        self.show_page_number = False if (self.no_padding or new_tmpl.hide_page_number_by_default) else True
+        if new_tmpl.hide_page_title_by_default:
+            self.show_title = False
         new_slots: list[SlotPlacement] = []
         photo_iter = iter(old_photo_slots)
         text_iter = iter(old_text_slots)
@@ -528,6 +558,10 @@ class BookPage:
             template_id=self.template_id,
             title=self.title,
             show_title=self.show_title,
+            show_page_number=self.show_page_number,
+            no_padding=self.no_padding,
+            overlay_box_style=self.overlay_box_style,
+            text_color_mode=self.text_color_mode,
             slots=[s.clone() for s in self.slots],
             background_override=self.background_override,
         )
@@ -541,17 +575,37 @@ class BookPage:
             "show_title": self.show_title,
             "slots": [s.to_dict() for s in self.slots],
         }
+        if not self.show_page_number:
+            d["show_page_number"] = False
+        if self.no_padding:
+            d["no_padding"] = True
+        if self.overlay_box_style == "light":
+            d["overlay_box_style"] = "light"
+        if self.text_color_mode in ("dark", "light"):
+            d["text_color_mode"] = self.text_color_mode
         if self.background_override:
             d["background_override"] = self.background_override
         return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BookPage:
+        raw_tmpl_id = str(data.get("template_id", "grid_2x2"))
+        legacy_full_bleed = raw_tmpl_id == "full_bleed"
+        tmpl = get_template(raw_tmpl_id)
+        no_pad = bool(data.get("no_padding", legacy_full_bleed))
+        default_show_pn = not (no_pad or tmpl.hide_page_number_by_default)
+        default_show_title = False if legacy_full_bleed else (not tmpl.hide_page_title_by_default)
+        raw_obs = data.get("overlay_box_style", "dark")
+        raw_tcm = data.get("text_color_mode", "auto")
         page = cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
-            template_id=str(data.get("template_id", "grid_2x2")),
+            template_id=tmpl.id,
             title=str(data.get("title", "")),
-            show_title=bool(data.get("show_title", True)),
+            show_title=bool(data.get("show_title", default_show_title)),
+            show_page_number=bool(data.get("show_page_number", default_show_pn)),
+            no_padding=no_pad,
+            overlay_box_style="light" if raw_obs == "light" else "dark",
+            text_color_mode=raw_tcm if raw_tcm in ("auto", "dark", "light") else "auto",
             slots=[SlotPlacement.from_dict(s) for s in data.get("slots", [])],
             background_override=data.get("background_override"),
         )
@@ -560,20 +614,441 @@ class BookPage:
 
 
 @dataclass
+class BookCoverSpec:
+    """Cover & spine physical specification (Hardcover or Paperback)."""
+
+    binding_type: str = "hardcover"  # "hardcover" (20 mm wrap bleed + 5 mm hinges) or "paperback" (3 mm bleed)
+    layout_style: str = "framed"  # Legacy cover wrap preset ("framed", "full_bleed", "minimal_text", "photo_only")
+    spine_width_mm: float = 12.0
+    background_color: str = "#FFFFFF"
+    text_color: str = "#1F2328"
+    front_title: str = ""
+    front_subtitle: str = ""
+    front_photo_rel_path: str | None = None
+    front_photo_full_bleed: bool = False
+    front_zoom: float = 1.0
+    front_pan_x: float = 0.0
+    front_pan_y: float = 0.0
+    spine_text: str = ""
+    back_photo_rel_path: str | None = None
+    back_zoom: float = 1.0
+    back_pan_x: float = 0.0
+    back_pan_y: float = 0.0
+    back_text: str = ""
+
+    def clamp_crops(self) -> None:
+        self.front_zoom = max(1.0, min(6.0, float(self.front_zoom)))
+        self.front_pan_x = max(-1.0, min(1.0, float(self.front_pan_x)))
+        self.front_pan_y = max(-1.0, min(1.0, float(self.front_pan_y)))
+        self.back_zoom = max(1.0, min(6.0, float(self.back_zoom)))
+        self.back_pan_x = max(-1.0, min(1.0, float(self.back_pan_x)))
+        self.back_pan_y = max(-1.0, min(1.0, float(self.back_pan_y)))
+
+    def reset_front_crop(self) -> None:
+        self.front_zoom = 1.0
+        self.front_pan_x = 0.0
+        self.front_pan_y = 0.0
+
+    def reset_back_crop(self) -> None:
+        self.back_zoom = 1.0
+        self.back_pan_x = 0.0
+        self.back_pan_y = 0.0
+
+    @property
+    def effective_layout_style(self) -> str:
+        if self.layout_style in ("framed", "full_bleed", "minimal_text", "photo_only"):
+            if self.layout_style == "framed" and self.front_photo_full_bleed:
+                return "full_bleed"
+            return self.layout_style
+        return "full_bleed" if self.front_photo_full_bleed else "framed"
+
+    @property
+    def is_hardcover(self) -> bool:
+        return self.binding_type == "hardcover"
+
+    @property
+    def bleed_mm(self) -> float:
+        return 20.0 if self.is_hardcover else 3.0
+
+    @property
+    def hinge_mm(self) -> float:
+        return 5.0 if self.is_hardcover else 0.0
+
+    @property
+    def safe_margin_mm(self) -> float:
+        return 8.0 if self.is_hardcover else 5.0
+
+    def trim_size_mm(self, page_w_mm: float, page_h_mm: float) -> tuple[float, float]:
+        return (2.0 * page_w_mm + max(0.0, self.spine_width_mm), page_h_mm)
+
+    def sheet_size_mm(self, page_w_mm: float, page_h_mm: float) -> tuple[float, float]:
+        tw, th = self.trim_size_mm(page_w_mm, page_h_mm)
+        b = self.bleed_mm
+        return (tw + 2.0 * b, th + 2.0 * b)
+
+    @staticmethod
+    def estimate_spine_mm(page_count: int, binding_type: str = "hardcover") -> float:
+        """Approximate spine width in mm (assuming ~150 gsm photobook stock); verify with your printer."""
+        leaves = max(1, (page_count + 1) // 2)
+        paper_mm = leaves * 0.135
+        boards_mm = 4.5 if binding_type == "hardcover" else 0.6
+        return round(max(3.0, paper_mm + boards_mm), 1)
+
+    def clone(self) -> BookCoverSpec:
+        return BookCoverSpec.from_dict(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        self.clamp_crops()
+        d: dict[str, Any] = {
+            "binding_type": self.binding_type,
+            "layout_style": self.effective_layout_style,
+            "spine_width_mm": self.spine_width_mm,
+            "background_color": self.background_color,
+            "text_color": self.text_color,
+            "front_title": self.front_title,
+            "front_subtitle": self.front_subtitle,
+            "front_photo_rel_path": self.front_photo_rel_path,
+            "front_photo_full_bleed": self.effective_layout_style in ("full_bleed", "photo_only"),
+            "spine_text": self.spine_text,
+            "back_photo_rel_path": self.back_photo_rel_path,
+            "back_text": self.back_text,
+        }
+        if self.front_zoom != 1.0 or self.front_pan_x != 0.0 or self.front_pan_y != 0.0:
+            d["front_zoom"] = round(self.front_zoom, 4)
+            d["front_pan_x"] = round(self.front_pan_x, 4)
+            d["front_pan_y"] = round(self.front_pan_y, 4)
+        if self.back_zoom != 1.0 or self.back_pan_x != 0.0 or self.back_pan_y != 0.0:
+            d["back_zoom"] = round(self.back_zoom, 4)
+            d["back_pan_x"] = round(self.back_pan_x, 4)
+            d["back_pan_y"] = round(self.back_pan_y, 4)
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> BookCoverSpec:
+        if not isinstance(data, dict):
+            return cls()
+        bt = str(data.get("binding_type", "hardcover"))
+        if bt not in ("hardcover", "paperback"):
+            bt = "hardcover"
+        full_bleed_flag = bool(data.get("front_photo_full_bleed", False))
+        raw_style = data.get("layout_style")
+        if raw_style in ("framed", "full_bleed", "minimal_text", "photo_only"):
+            style = str(raw_style)
+        else:
+            style = "full_bleed" if full_bleed_flag else "framed"
+        spec = cls(
+            binding_type=bt,
+            layout_style=style,
+            spine_width_mm=max(0.0, min(80.0, float(data.get("spine_width_mm", 12.0)))),
+            background_color=str(data.get("background_color", "#FFFFFF")),
+            text_color=str(data.get("text_color", "#1F2328")),
+            front_title=str(data.get("front_title", "")),
+            front_subtitle=str(data.get("front_subtitle", "")),
+            front_photo_rel_path=data.get("front_photo_rel_path"),
+            front_photo_full_bleed=style in ("full_bleed", "photo_only"),
+            front_zoom=float(data.get("front_zoom", 1.0)),
+            front_pan_x=float(data.get("front_pan_x", 0.0)),
+            front_pan_y=float(data.get("front_pan_y", 0.0)),
+            spine_text=str(data.get("spine_text", "")),
+            back_photo_rel_path=data.get("back_photo_rel_path"),
+            back_zoom=float(data.get("back_zoom", 1.0)),
+            back_pan_x=float(data.get("back_pan_x", 0.0)),
+            back_pan_y=float(data.get("back_pan_y", 0.0)),
+            back_text=str(data.get("back_text", "")),
+        )
+        spec.clamp_crops()
+        return spec
+
+
+def _make_default_front_cover_page(title: str = "") -> BookPage:
+    page = BookPage(
+        template_id="single_full",
+        title=title,
+        show_title=bool(title.strip()),
+        show_page_number=False,
+    )
+    page.ensure_slot_count()
+    return page
+
+
+def _make_default_spine_page(title: str = "") -> BookPage:
+    page = BookPage(
+        template_id="story_full",
+        title="",
+        show_title=False,
+        show_page_number=False,
+    )
+    page.ensure_slot_count()
+    if title.strip() and page.slots:
+        page.slots[0].text_heading = title.strip()
+        page.slots[0].text_align = "center"
+        page.slots[0].text_valign = "center"
+    return page
+
+
+def _make_default_back_cover_page() -> BookPage:
+    page = BookPage(
+        template_id="story_full",
+        title="",
+        show_title=False,
+        show_page_number=False,
+    )
+    page.ensure_slot_count()
+    return page
+
+
+def _migrate_legacy_cover_to_pages(
+    cover: BookCoverSpec,
+    project_name: str,
+) -> tuple[BookPage, BookPage, BookPage]:
+    """Build initial Front/Spine/Back BookPages from legacy BookCoverSpec fields when upgrading an older JSON."""
+    bg_override = cover.background_color if cover.background_color and cover.background_color.upper() != "#FFFFFF" else None
+
+    # Front cover
+    if cover.front_photo_rel_path:
+        is_fb = cover.effective_layout_style in ("full_bleed", "photo_only")
+        front = BookPage(
+            template_id="single_full",
+            title=cover.front_title or project_name,
+            show_title=bool((cover.front_title or "").strip()) and not is_fb,
+            show_page_number=False,
+            no_padding=is_fb,
+            background_override=bg_override,
+        )
+        front.ensure_slot_count()
+        front.slots[0].photo_rel_path = cover.front_photo_rel_path
+        front.slots[0].show_caption = False
+        front.slots[0].zoom = cover.front_zoom
+        front.slots[0].pan_x = cover.front_pan_x
+        front.slots[0].pan_y = cover.front_pan_y
+    elif cover.front_title.strip() or cover.front_subtitle.strip():
+        front = BookPage(
+            template_id="title_page",
+            title="",
+            show_title=False,
+            show_page_number=False,
+            background_override=bg_override,
+        )
+        front.ensure_slot_count()
+        front.slots[0].text_heading = cover.front_title.strip()
+        front.slots[0].text_body = cover.front_subtitle.strip()
+    else:
+        front = _make_default_front_cover_page(project_name)
+        front.background_override = bg_override
+
+    # Spine
+    spine = _make_default_spine_page(cover.spine_text or project_name)
+    spine.background_override = bg_override
+
+    # Back cover
+    if cover.back_photo_rel_path:
+        back = BookPage(
+            template_id="single_full",
+            title="",
+            show_title=False,
+            show_page_number=False,
+            background_override=bg_override,
+        )
+        back.ensure_slot_count()
+        back.slots[0].photo_rel_path = cover.back_photo_rel_path
+        back.slots[0].show_caption = bool(cover.back_text.strip())
+        back.slots[0].caption_override = cover.back_text.strip() or None
+        back.slots[0].zoom = cover.back_zoom
+        back.slots[0].pan_x = cover.back_pan_x
+        back.slots[0].pan_y = cover.back_pan_y
+    else:
+        back = _make_default_back_cover_page()
+        back.background_override = bg_override
+        if cover.back_text.strip() and back.slots:
+            back.slots[0].text_body = cover.back_text.strip()
+
+    return front, spine, back
+
+
+@dataclass
+class ProjectSettingsBundle:
+    """Reusable non-content settings extracted from an existing PhotoBook.json."""
+
+    source_name: str
+    source_path: Path
+    book_format: BookFormat
+    cover_binding_type: str = "hardcover"
+    cover_spine_width_mm: float = 12.0
+    cover_background_color: str = "#FFFFFF"
+    cover_text_color: str = "#1F2328"
+    front_cover_template_id: str = "single_full"
+    front_cover_background_override: str | None = None
+    spine_template_id: str = "story_full"
+    spine_background_override: str | None = None
+    back_cover_template_id: str = "story_full"
+    back_cover_background_override: str | None = None
+    people: list[FamilyMember] = field(default_factory=list)
+    custom_tags: list[str] = field(default_factory=list)
+
+
+def extract_project_settings(path: Path) -> ProjectSettingsBundle:
+    """Read book format, cover specs, family members, and custom tags from any PhotoBook.json (no contents)."""
+    target = Path(path).resolve()
+    data = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Selected file is not a valid Photobook project JSON.")
+    if "book_format" not in data and "pages" not in data and "photos" not in data:
+        raise ValueError("Selected JSON file does not look like a PhotoBook.json project.")
+
+    fmt = BookFormat.from_dict(data.get("book_format", {}))
+    cov = BookCoverSpec.from_dict(data.get("cover"))
+
+    def _extract_page_style(raw: Any, default_tmpl: str) -> tuple[str, str | None]:
+        if isinstance(raw, dict):
+            tid = str(raw.get("template_id") or default_tmpl)
+            bg = raw.get("background_override")
+            return (get_template(tid).id, str(bg) if bg else None)
+        return (default_tmpl, None)
+
+    fc_tmpl, fc_bg = _extract_page_style(data.get("front_cover_page"), "single_full")
+    sp_tmpl, sp_bg = _extract_page_style(data.get("spine_page"), "story_full")
+    bc_tmpl, bc_bg = _extract_page_style(data.get("back_cover_page"), "story_full")
+
+    people = [FamilyMember.from_dict(p) for p in data.get("people", []) if isinstance(p, dict)]
+    tags_seen: dict[str, str] = {}
+    for t in data.get("custom_tags", []):
+        cleaned = str(t).strip()
+        if cleaned and cleaned.lower() not in tags_seen:
+            tags_seen[cleaned.lower()] = cleaned
+
+    return ProjectSettingsBundle(
+        source_name=str(data.get("name") or target.stem),
+        source_path=target,
+        book_format=fmt,
+        cover_binding_type=cov.binding_type,
+        cover_spine_width_mm=cov.spine_width_mm,
+        cover_background_color=cov.background_color,
+        cover_text_color=cov.text_color,
+        front_cover_template_id=fc_tmpl,
+        front_cover_background_override=fc_bg,
+        spine_template_id=sp_tmpl,
+        spine_background_override=sp_bg,
+        back_cover_template_id=bc_tmpl,
+        back_cover_background_override=bc_bg,
+        people=people,
+        custom_tags=list(tags_seen.values()),
+    )
+
+
+@dataclass
 class AlbumProject:
-    """Full photobook project stored in PhotoBook.json (relative collaborative or absolute solo mode)."""
+    """Full photobook project stored in PhotoBook.json (relative portable or absolute solo mode)."""
 
     name: str
     book_format: BookFormat = field(default_factory=BookFormat)
     storage_mode: str = STORAGE_MODE_RELATIVE  # "relative" (Portable) or "absolute" (Solo / This PC Only)
     photos: list[PhotoItem] = field(default_factory=list)
     pages: list[BookPage] = field(default_factory=list)
+    front_cover_page: BookPage = field(default_factory=_make_default_front_cover_page)
+    spine_page: BookPage = field(default_factory=_make_default_spine_page)
+    back_cover_page: BookPage = field(default_factory=_make_default_back_cover_page)
     people: list[FamilyMember] = field(default_factory=list)
     custom_tags: list[str] = field(default_factory=list)
+    cover: BookCoverSpec = field(default_factory=BookCoverSpec)
     created_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
-    # Runtime-only path (never written into JSON so collaborative folders remain 100% portable!)
+    # Runtime-only path (never written into JSON so portable folders remain 100% portable!)
     project_file: Path | None = None
+
+    def get_page_by_index(self, page_index: int) -> BookPage | None:
+        """Return Front Cover (-1), Spine (-2), Back Cover (-3), or interior BookPage (0..N-1)."""
+        if page_index == PAGE_IDX_FRONT_COVER:
+            return self.front_cover_page
+        if page_index == PAGE_IDX_SPINE:
+            return self.spine_page
+        if page_index == PAGE_IDX_BACK_COVER:
+            return self.back_cover_page
+        if 0 <= page_index < len(self.pages):
+            return self.pages[page_index]
+        return None
+
+    @staticmethod
+    def is_cover_page_index(page_index: int) -> bool:
+        return page_index in COVER_PAGE_INDICES
+
+    def page_dimensions_mm(self, page_index: int) -> tuple[float, float]:
+        """Return physical trim (width_mm, height_mm) for any interior or cover/spine page."""
+        fmt = self.book_format
+        if page_index == PAGE_IDX_SPINE:
+            return (max(3.0, self.cover.spine_width_mm), fmt.page_height_mm)
+        return (fmt.page_width_mm, fmt.page_height_mm)
+
+    def page_label(self, page_index: int) -> str:
+        if page_index == PAGE_IDX_FRONT_COVER:
+            return "Front Cover"
+        if page_index == PAGE_IDX_SPINE:
+            return f"Spine ({self.cover.spine_width_mm:g} mm)"
+        if page_index == PAGE_IDX_BACK_COVER:
+            return "Back Cover"
+        return f"Page {page_index + 1}"
+
+    def all_book_pages(self) -> list[tuple[int, BookPage]]:
+        """Return (page_index, BookPage) for cover/spine pages plus all interior pages."""
+        result: list[tuple[int, BookPage]] = [
+            (PAGE_IDX_FRONT_COVER, self.front_cover_page),
+            (PAGE_IDX_SPINE, self.spine_page),
+            (PAGE_IDX_BACK_COVER, self.back_cover_page),
+        ]
+        for idx, page in enumerate(self.pages):
+            result.append((idx, page))
+        return result
+
+    def apply_imported_settings(
+        self,
+        bundle: ProjectSettingsBundle,
+        *,
+        include_format: bool = True,
+        include_cover_settings: bool = True,
+        include_people: bool = True,
+        include_tags: bool = True,
+        apply_cover_templates: bool = False,
+    ) -> dict[str, int]:
+        """Copy book settings from another project without touching photos, interior pages, or cover contents."""
+        stats = {"format": 0, "cover": 0, "people_added": 0, "tags_added": 0}
+        if include_format:
+            self.book_format = bundle.book_format.clone()
+            stats["format"] = 1
+        if include_cover_settings:
+            self.cover.binding_type = bundle.cover_binding_type
+            self.cover.spine_width_mm = bundle.cover_spine_width_mm
+            self.cover.background_color = bundle.cover_background_color
+            self.cover.text_color = bundle.cover_text_color
+            if apply_cover_templates:
+                self.front_cover_page.set_template(bundle.front_cover_template_id)
+                self.front_cover_page.show_page_number = False
+                self.spine_page.set_template(bundle.spine_template_id)
+                self.spine_page.show_page_number = False
+                self.back_cover_page.set_template(bundle.back_cover_template_id)
+                self.back_cover_page.show_page_number = False
+            if bundle.front_cover_background_override is not None:
+                self.front_cover_page.background_override = bundle.front_cover_background_override
+            if bundle.spine_background_override is not None:
+                self.spine_page.background_override = bundle.spine_background_override
+            if bundle.back_cover_background_override is not None:
+                self.back_cover_page.background_override = bundle.back_cover_background_override
+            stats["cover"] = 1
+        if include_people:
+            existing_names = {p.name.strip().lower() for p in self.people if p.name.strip()}
+            for person in bundle.people:
+                key = person.name.strip().lower()
+                if key and key not in existing_names:
+                    self.people.append(person.clone())
+                    existing_names.add(key)
+                    stats["people_added"] += 1
+        if include_tags:
+            existing_tags = {t.strip().lower() for t in self.all_tags()}
+            for tag in bundle.custom_tags:
+                cleaned = tag.strip()
+                if cleaned and cleaned.lower() not in existing_tags:
+                    self.custom_tags.append(cleaned)
+                    existing_tags.add(cleaned.lower())
+                    stats["tags_added"] += 1
+        return stats
 
     @property
     def is_solo_mode(self) -> bool:
@@ -593,7 +1068,10 @@ class AlbumProject:
         p = Path(rel_path)
         if p.is_absolute():
             return p
-        return (self.root_dir / p).resolve()
+        joined = self.root_dir / p
+        if ".." in p.parts:
+            return Path(os.path.normpath(str(joined)))
+        return joined
 
     def normalize_photo_key(self, abs_path: Path) -> str:
         """Convert an absolute filesystem path into the canonical stored key for this project's mode."""
@@ -613,7 +1091,7 @@ class AlbumProject:
         before = len(self.photos)
         self.photos = [p for p in self.photos if p.rel_path not in norm_set]
         removed = before - len(self.photos)
-        for page in self.pages:
+        for _idx, page in self.all_book_pages():
             for slot in page.slots:
                 if slot.photo_rel_path in norm_set:
                     slot.photo_rel_path = None
@@ -621,6 +1099,12 @@ class AlbumProject:
                     slot.show_date = False
                     slot.shown_people_ids = []
                     slot.reset_crop()
+        if self.cover.front_photo_rel_path in norm_set:
+            self.cover.front_photo_rel_path = None
+            self.cover.reset_front_crop()
+        if self.cover.back_photo_rel_path in norm_set:
+            self.cover.back_photo_rel_path = None
+            self.cover.reset_back_crop()
         return removed
 
     def relink_photo(self, old_path: str, new_abs_path: Path) -> str:
@@ -657,10 +1141,14 @@ class AlbumProject:
                     old_photo.width = w
                     old_photo.height = h
 
-        for page in self.pages:
+        for _idx, page in self.all_book_pages():
             for slot in page.slots:
                 if slot.photo_rel_path == old_norm:
                     slot.photo_rel_path = new_key
+        if self.cover.front_photo_rel_path == old_norm:
+            self.cover.front_photo_rel_path = new_key
+        if self.cover.back_photo_rel_path == old_norm:
+            self.cover.back_photo_rel_path = new_key
 
         self.photos.sort(key=lambda p: (p.effective_date or "9999-99-99", p.rel_path.lower()))
         return new_key
@@ -735,7 +1223,7 @@ class AlbumProject:
     def missing_placed_photos(self) -> list[tuple[int, int, str]]:
         """Return (page_index, slot_index, rel_path) for placed slots whose source photo is missing."""
         missing: list[tuple[int, int, str]] = []
-        for page_idx, page in enumerate(self.pages):
+        for page_idx, page in self.all_book_pages():
             for slot_idx, slot in enumerate(page.slots):
                 if slot.photo_rel_path and self.is_photo_missing(slot.photo_rel_path):
                     missing.append((page_idx, slot_idx, slot.photo_rel_path))
@@ -746,19 +1234,25 @@ class AlbumProject:
         missing_paths = {p.rel_path for p in self.missing_photos()}
         if not missing_paths:
             # Also check for orphaned slot references not in self.photos
-            for page in self.pages:
+            for _idx, page in self.all_book_pages():
                 for slot in page.slots:
                     if slot.photo_rel_path and self.is_photo_missing(slot.photo_rel_path):
                         missing_paths.add(slot.photo_rel_path)
         if not missing_paths:
             return 0
         self.photos = [p for p in self.photos if p.rel_path not in missing_paths]
-        for page in self.pages:
+        for _idx, page in self.all_book_pages():
             for slot in page.slots:
                 if slot.photo_rel_path in missing_paths:
                     slot.photo_rel_path = None
                     slot.caption_override = None
                     slot.reset_crop()
+        if self.cover.front_photo_rel_path in missing_paths:
+            self.cover.front_photo_rel_path = None
+            self.cover.reset_front_crop()
+        if self.cover.back_photo_rel_path in missing_paths:
+            self.cover.back_photo_rel_path = None
+            self.cover.reset_back_crop()
         return len(missing_paths)
 
     def photo_by_path(self, rel_path: str | None) -> PhotoItem | None:
@@ -836,7 +1330,7 @@ class AlbumProject:
             if tag_filter and not photo.has_tag(tag_filter):
                 continue
             if needle:
-                hay = f"{photo.rel_path} {photo.caption} {' '.join(photo.tags)}".lower()
+                hay = f"{photo.rel_path} {rich_text_to_plain(photo.caption)} {' '.join(photo.tags)}".lower()
                 if needle not in hay:
                     continue
             result.append(photo)
@@ -844,16 +1338,22 @@ class AlbumProject:
         return result
 
     def photo_usage_counts(self) -> dict[str, int]:
-        """Count how many times each photo appears across all book pages."""
+        """Count how many times each photo appears across cover, spine, and interior pages."""
         counts: dict[str, int] = {}
-        for page in self.pages:
+        for _idx, page in self.all_book_pages():
             for slot in page.slots:
                 if slot.photo_rel_path:
                     counts[slot.photo_rel_path] = counts.get(slot.photo_rel_path, 0) + 1
         return counts
 
     def add_page(self, template_id: str = "grid_2x2", title: str = "", index: int | None = None) -> BookPage:
-        page = BookPage(template_id=template_id, title=title, show_title=True)
+        tmpl = get_template(template_id)
+        page = BookPage(
+            template_id=tmpl.id,
+            title=title,
+            show_title=not tmpl.hide_page_title_by_default,
+            show_page_number=not tmpl.hide_page_number_by_default,
+        )
         page.ensure_slot_count()
         if index is None or index >= len(self.pages):
             self.pages.append(page)
@@ -925,6 +1425,10 @@ class AlbumProject:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "book_format": self.book_format.to_dict(),
+            "cover": self.cover.to_dict(),
+            "front_cover_page": self.front_cover_page.to_dict(),
+            "spine_page": self.spine_page.to_dict(),
+            "back_cover_page": self.back_cover_page.to_dict(),
             "people": [p.to_dict() for p in self.people],
             "custom_tags": list(self.custom_tags),
             "photos": [p.to_dict() for p in self.photos],
@@ -939,12 +1443,29 @@ class AlbumProject:
         self.created_at = str(data.get("created_at", self.created_at))
         self.updated_at = str(data.get("updated_at", _now_iso()))
         self.book_format = BookFormat.from_dict(data.get("book_format", {}))
+        self.cover = BookCoverSpec.from_dict(data.get("cover"))
+        if isinstance(data.get("front_cover_page"), dict):
+            self.front_cover_page = BookPage.from_dict(data["front_cover_page"])
+            self.spine_page = (
+                BookPage.from_dict(data["spine_page"])
+                if isinstance(data.get("spine_page"), dict)
+                else _make_default_spine_page(self.name)
+            )
+            self.back_cover_page = (
+                BookPage.from_dict(data["back_cover_page"])
+                if isinstance(data.get("back_cover_page"), dict)
+                else _make_default_back_cover_page()
+            )
+        else:
+            self.front_cover_page, self.spine_page, self.back_cover_page = _migrate_legacy_cover_to_pages(
+                self.cover, self.name
+            )
         self.people = [FamilyMember.from_dict(p) for p in data.get("people", [])]
         self.custom_tags = [str(t) for t in data.get("custom_tags", [])]
         self.photos = [PhotoItem.from_dict(p) for p in data.get("photos", [])]
         self.pages = [BookPage.from_dict(pg) for pg in data.get("pages", [])]
         if not self.pages:
-            self.add_page("single_classic", title=self.name)
+            self.add_page("single_full", title=self.name)
 
     def save(self, path: Path | None = None) -> Path:
         target = Path(path) if path is not None else self.project_file
@@ -969,9 +1490,29 @@ class AlbumProject:
         mode = str(data.get("storage_mode", STORAGE_MODE_RELATIVE))
         if mode not in (STORAGE_MODE_RELATIVE, STORAGE_MODE_ABSOLUTE):
             mode = STORAGE_MODE_RELATIVE
+        proj_name = str(data.get("name", target.parent.name or "Untitled Photobook"))
+        cover_spec = BookCoverSpec.from_dict(data.get("cover"))
+        if isinstance(data.get("front_cover_page"), dict):
+            front_pg = BookPage.from_dict(data["front_cover_page"])
+            spine_pg = (
+                BookPage.from_dict(data["spine_page"])
+                if isinstance(data.get("spine_page"), dict)
+                else _make_default_spine_page(proj_name)
+            )
+            back_pg = (
+                BookPage.from_dict(data["back_cover_page"])
+                if isinstance(data.get("back_cover_page"), dict)
+                else _make_default_back_cover_page()
+            )
+        else:
+            front_pg, spine_pg, back_pg = _migrate_legacy_cover_to_pages(cover_spec, proj_name)
         project = cls(
-            name=str(data.get("name", target.parent.name or "Untitled Photobook")),
+            name=proj_name,
             book_format=BookFormat.from_dict(data.get("book_format", {})),
+            cover=cover_spec,
+            front_cover_page=front_pg,
+            spine_page=spine_pg,
+            back_cover_page=back_pg,
             storage_mode=mode,
             photos=[PhotoItem.from_dict(p) for p in data.get("photos", [])],
             pages=[BookPage.from_dict(pg) for pg in data.get("pages", [])],
@@ -982,7 +1523,7 @@ class AlbumProject:
             project_file=target,
         )
         if not project.pages:
-            project.add_page("single_classic", title=project.name)
+            project.add_page("single_full", title=project.name)
         return project
 
     @classmethod
@@ -1000,14 +1541,18 @@ class AlbumProject:
         folder = Path(folder).resolve()
         folder.mkdir(parents=True, exist_ok=True)
         project_file = folder / filename
+        proj_name = name.strip() or folder.name or "Untitled Photobook"
         project = cls(
-            name=name.strip() or folder.name or "Untitled Photobook",
+            name=proj_name,
             book_format=book_format.clone(),
             storage_mode=storage_mode,
+            front_cover_page=_make_default_front_cover_page(proj_name),
+            spine_page=_make_default_spine_page(proj_name),
+            back_cover_page=_make_default_back_cover_page(),
             people=[p.clone() for p in (people or [])],
             project_file=project_file,
         )
-        project.add_page("single_classic", title=project.name)
+        project.add_page("single_full", title=project.name)
         if scan_now and storage_mode == STORAGE_MODE_RELATIVE:
             project.scan_folder(recursive=True)
         project.save()

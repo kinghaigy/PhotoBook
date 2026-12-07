@@ -166,7 +166,9 @@ def build_app_stylesheet(palette: QPalette) -> str:
 
 
 def apply_app_stylesheet(app: QApplication) -> None:
-    app.setStyleSheet(build_app_stylesheet(app.palette()))
+    qss = build_app_stylesheet(app.palette())
+    if app.styleSheet() != qss:
+        app.setStyleSheet(qss)
 
 
 def make_template_icon(template: PageTemplate, palette: QPalette, size: QSize = QSize(56, 42)) -> QIcon:
@@ -191,11 +193,18 @@ def make_template_icon(template: PageTemplate, palette: QPalette, size: QSize = 
     painter.setPen(QPen(paper_border, 1.1))
     painter.drawRoundedRect(page_rect, 2.5, 2.5)
 
-    margin = 4.5
+    margin = 0.0 if getattr(template, "full_bleed", False) else 4.5
     content_x = page_rect.x() + margin
     content_y = page_rect.y() + margin
     content_w = page_rect.width() - 2 * margin
     content_h = page_rect.height() - 2 * margin
+
+    if not template.slots:
+        # Clean blank page icon with subtle dashed interior rectangle
+        blank_pen = QPen(blend_colors(paper_border, paper_bg, 0.35), 0.9, Qt.PenStyle.DashLine)
+        painter.setPen(blank_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(content_x, content_y, content_w, content_h), 1.2, 1.2)
 
     for spec in template.slots:
         sx, sy, sw, sh = compute_slot_rect(

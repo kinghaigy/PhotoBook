@@ -841,6 +841,86 @@ class TestSoloModeAndPathFixer(unittest.TestCase):
             help_dlg.close()
             win.close()
 
+    def test_rich_text_bold_italic_underline_in_captions_stories_and_pdf(self) -> None:
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtGui import QKeyEvent, QTextCursor
+        from photobook.models.rich_text import rich_text_to_plain
+        from photobook.services.pdf_exporter import ExportOptions, PdfExporter
+
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "rich_book"
+            _make_unique_photo(proj_dir / "pic.jpg", (70, 130, 190), 1, "2026:07:04 12:00:00")
+            proj = AlbumProject.create_new(
+                proj_dir, "Rich Text Book", BookFormat(), storage_mode=STORAGE_MODE_RELATIVE
+            )
+            win = MainWindow(proj, RecentProjectsStore(Path(td) / "recent.json"))
+            win.resize(1340, 820)
+            win.show()
+            win.organize_view._select_row(0)
+            self.app.processEvents()
+
+            # 1) Organize caption: format Bold, Italic, Underline using buttons & Ctrl+B/I/U
+            cap = win.organize_view.caption_edit
+            cap.setPlainText("Big day at beach")
+            cur = cap.textCursor()
+            cur.setPosition(0)
+            cur.setPosition(3, QTextCursor.MoveMode.KeepAnchor)  # "Big"
+            cap.setTextCursor(cur)
+            QApplication.sendEvent(
+                cap, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_B, Qt.KeyboardModifier.ControlModifier)
+            )
+
+            cur.setPosition(4)
+            cur.setPosition(7, QTextCursor.MoveMode.KeepAnchor)  # "day"
+            cap.setTextCursor(cur)
+            win.organize_view.caption_toolbar.italic_btn.click()
+
+            cur.setPosition(11)
+            cur.setPosition(16, QTextCursor.MoveMode.KeepAnchor)  # "beach"
+            cap.setTextCursor(cur)
+            QApplication.sendEvent(
+                cap, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_U, Qt.KeyboardModifier.ControlModifier)
+            )
+            self.app.processEvents()
+
+            self.assertEqual(proj.photos[0].caption, "<b>Big</b> <i>day</i> at <u>beach</u>")
+            self.assertEqual(rich_text_to_plain(proj.photos[0].caption), "Big day at beach")
+            # Search matches plain text, not HTML tags
+            self.assertEqual(len(proj.sorted_photos(search_text="Big day")), 1)
+            self.assertEqual(len(proj.sorted_photos(search_text="<b>")), 0)
+
+            # 2) Book Layout photo caption reflects formatted caption & allows B/I/U editing
+            win.switch_workflow(1)
+            win.book_view.canvas.place_photo_in_slot(0, "pic.jpg")
+            self.app.processEvents()
+            self.assertEqual(win.book_view.slot_caption_edit.to_rich_text(), "<b>Big</b> <i>day</i> at <u>beach</u>")
+
+            # 3) Story text box supports B / I / U formatting
+            win.book_view._add_page()
+            win.book_view._apply_template("story_full")
+            self.app.processEvents()
+            story = win.book_view.text_body_edit
+            story.setPlainText("Unforgettable summer trip")
+            sc = story.textCursor()
+            sc.setPosition(0)
+            sc.setPosition(13, QTextCursor.MoveMode.KeepAnchor)  # "Unforgettable"
+            story.setTextCursor(sc)
+            win.book_view.text_body_toolbar.bold_btn.click()
+            win.book_view.text_body_toolbar.underline_btn.click()
+            self.app.processEvents()
+            self.assertEqual(proj.pages[1].slots[0].text_body, "<b><u>Unforgettable</u></b> summer trip")
+
+            # 4) Save/reload round-trip preserves exact inline formatting & exports cleanly to PDF
+            proj.save()
+            reloaded = AlbumProject.load(proj.project_file)
+            self.assertEqual(reloaded.photos[0].caption, "<b>Big</b> <i>day</i> at <u>beach</u>")
+            self.assertEqual(reloaded.pages[1].slots[0].text_body, "<b><u>Unforgettable</u></b> summer trip")
+
+            pdf_out = Path(td) / "rich_text_export.pdf"
+            PdfExporter.export(reloaded, ExportOptions(output_path=pdf_out, dpi=150))
+            self.assertTrue(pdf_out.is_file() and pdf_out.stat().st_size > 1000)
+            win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
